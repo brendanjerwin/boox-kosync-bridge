@@ -1,4 +1,4 @@
-# KOSync Onyx Companion
+# Boox KOSync Bridge
 
 A standalone Android companion app for Onyx Boox devices that keeps the
 stock Boox library's reading progress honest.
