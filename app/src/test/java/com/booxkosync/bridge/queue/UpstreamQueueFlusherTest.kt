@@ -1,0 +1,294 @@
+package com.booxkosync.bridge.queue
+
+import com.booxkosync.bridge.data.BridgeConfig
+import com.booxkosync.bridge.data.BridgeConfigProvider
+import com.booxkosync.bridge.data.SyncStatusRecorder
+import com.booxkosync.bridge.data.SyncStatusSnapshot
+import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class InMemoryUpdateQueueStore : UpdateQueueStore {
+    private var nextId = 1L
+    private val items = mutableListOf<QueuedUpdate>()
+
+    @Synchronized
+    override fun enqueueOrReplace(
+        document: String,
+        requestPath: String,
+        requestBody: String,
+        authUser: String?,
+        authKey: String?,
+        acceptHeader: String?,
+        contentType: String?,
+        percentage: Double?,
+        createdAtMs: Long,
+        initialError: String?
+    ): Int {
+        val doc = document.lowercase()
+        if (doc.isNotBlank()) {
+            items.removeAll { it.document == doc && it.authUser == authUser }
+        }
+        items.add(
+            QueuedUpdate(
+                id = nextId++,
+                document = doc,
+                requestPath = requestPath,
+                requestBody = requestBody,
+                authUser = authUser,
+                authKey = authKey,
+                acceptHeader = acceptHeader,
+                contentType = contentType,
+                percentage = percentage,
+                createdAtMs = createdAtMs,
+                attemptCount = 0,
+                lastError = initialError
+            )
+        )
+        return items.size
+    }
+
+    @Synchronized
+    override fun listPending(): List<QueuedUpdate> = items.sortedWith(compareBy({ it.createdAtMs }, { it.id }))
+
+    @Synchronized
+    override fun findLatestForDocument(document: String, authUser: String?): QueuedUpdate? {
+        val doc = document.lowercase()
+        return items.filter { it.document == doc && (authUser == null || it.authUser == null || it.authUser == authUser) }
+            .maxWithOrNull(compareBy({ it.createdAtMs }, { it.id }))
+    }
+
+    @Synchronized
+    override fun remove(id: Long): Int {
+        items.removeAll { it.id == id }
+        return items.size
+    }
+
+    @Synchronized
+    override fun recordAttemptFailure(id: Long, error: String) {
+        val idx = items.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val cur = items[idx]
+            items[idx] = cur.copy(attemptCount = cur.attemptCount + 1, lastError = error)
+        }
+    }
+
+    @Synchronized
+    override fun count(): Int = items.size
+}
+
+class InMemorySyncStatusRecorder : SyncStatusRecorder {
+    private var lastSyncTimeMs: Long = 0L
+    private var lastForwardedSummary: String = ""
+    private var queuedCount: Int = 0
+    private var lastError: String = ""
+
+    override fun recordForwarded(timestampMs: Long, summary: String, queuedCount: Int) {
+        lastSyncTimeMs = timestampMs
+        lastForwardedSummary = summary
+        this.queuedCount = queuedCount
+        lastError = ""
+    }
+
+    override fun recordQueued(timestampMs: Long, summary: String, queuedCount: Int, error: String) {
+        lastSyncTimeMs = timestampMs
+        lastForwardedSummary = summary
+        this.queuedCount = queuedCount
+        lastError = error
+    }
+
+    override fun recordError(error: String, queuedCount: Int?) {
+        lastError = error
+        if (queuedCount != null) this.queuedCount = queuedCount
+    }
+
+    override fun updateQueuedCount(queuedCount: Int) {
+        this.queuedCount = queuedCount
+    }
+
+    override fun getStatus(): SyncStatusSnapshot = SyncStatusSnapshot(
+        lastSyncTimeMs = lastSyncTimeMs,
+        lastForwardedSummary = lastForwardedSummary,
+        queuedCount = queuedCount,
+        lastError = lastError
+    )
+}
+
+class UpstreamQueueFlusherTest {
+
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun coalescesUpdatesPerDocumentAndFlushesInOrder() {
+        val queue = InMemoryUpdateQueueStore()
+        queue.enqueueOrReplace(
+            document = "doc1",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doc1","percentage":0.2}""",
+            authUser = "alice",
+            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            acceptHeader = "application/vnd.koreader.v1+json",
+            contentType = "application/json",
+            percentage = 0.2,
+            createdAtMs = 1000L,
+            initialError = "offline"
+        )
+        // Newer update for doc1 replaces older one
+        val countAfterCoalesce = queue.enqueueOrReplace(
+            document = "doc1",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doc1","percentage":0.5}""",
+            authUser = "alice",
+            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            acceptHeader = "application/vnd.koreader.v1+json",
+            contentType = "application/json",
+            percentage = 0.5,
+            createdAtMs = 2000L,
+            initialError = "offline"
+        )
+        assertEquals(1, countAfterCoalesce)
+
+        // Different book stays queued alongside doc1
+        val countWithTwo = queue.enqueueOrReplace(
+            document = "doc2",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doc2","percentage":0.8}""",
+            authUser = "alice",
+            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            acceptHeader = "application/vnd.koreader.v1+json",
+            contentType = "application/json",
+            percentage = 0.8,
+            createdAtMs = 3000L,
+            initialError = "offline"
+        )
+        assertEquals(2, countWithTwo)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"doc1","timestamp":2}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"doc2","timestamp":3}"""))
+
+        val status = InMemorySyncStatusRecorder()
+        val configProvider = object : BridgeConfigProvider {
+            override fun getConfig() = BridgeConfig(
+                upstreamUrl = server.url("").toString(),
+                username = "alice",
+                authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                listenPort = 8080,
+                proxyEnabled = true,
+                booxWhitelistConfirmed = true
+            )
+        }
+
+        val flusher = UpstreamQueueFlusher(
+            configProvider = configProvider,
+            statusRecorder = status,
+            queueStore = queue,
+            forwarder = OkHttpUpstreamForwarder(),
+            clockMs = { 5000L }
+        )
+
+        val result = flusher.flushAll()
+        assertTrue(result is FlushOutcome.AllFlushed)
+        assertEquals(2, (result as FlushOutcome.AllFlushed).flushedCount)
+        assertEquals(0, queue.count())
+        assertEquals(0, status.getStatus().queuedCount)
+        assertEquals("", status.getStatus().lastError)
+
+        val req1 = server.takeRequest()
+        assertEquals("""{"document":"doc1","percentage":0.5}""", req1.body.readUtf8())
+        assertEquals("alice", req1.getHeader("x-auth-user"))
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", req1.getHeader("x-auth-key"))
+
+        val req2 = server.takeRequest()
+        assertEquals("""{"document":"doc2","percentage":0.8}""", req2.body.readUtf8())
+    }
+
+    @Test
+    fun keepsQueuedProgressOn5xxAndSignalsRetry() {
+        val queue = InMemoryUpdateQueueStore()
+        queue.enqueueOrReplace(
+            document = "doc1",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doc1","percentage":0.4}""",
+            authUser = "alice",
+            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            acceptHeader = null,
+            contentType = null,
+            percentage = 0.4,
+            createdAtMs = 1000L,
+            initialError = "offline"
+        )
+
+        server.enqueue(MockResponse().setResponseCode(503).setBody("Service Unavailable"))
+
+        val status = InMemorySyncStatusRecorder()
+        val configProvider = object : BridgeConfigProvider {
+            override fun getConfig() = BridgeConfig(
+                upstreamUrl = server.url("").toString(),
+                username = "alice",
+                authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                listenPort = 8080,
+                proxyEnabled = true,
+                booxWhitelistConfirmed = true
+            )
+        }
+
+        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder())
+        val result = flusher.flushAll()
+        assertTrue(result is FlushOutcome.RetryableFailure)
+        assertEquals(1, queue.count())
+        assertEquals(1, queue.listPending().first().attemptCount)
+        assertTrue(status.getStatus().lastError.contains("503"))
+    }
+
+    @Test
+    fun neverDropsProgressOn401AuthFailure() {
+        val queue = InMemoryUpdateQueueStore()
+        queue.enqueueOrReplace(
+            document = "doc1",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doc1","percentage":0.4}""",
+            authUser = "alice",
+            authKey = "badkey",
+            acceptHeader = null,
+            contentType = null,
+            percentage = 0.4,
+            createdAtMs = 1000L,
+            initialError = "offline"
+        )
+
+        server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
+
+        val status = InMemorySyncStatusRecorder()
+        val configProvider = object : BridgeConfigProvider {
+            override fun getConfig() = BridgeConfig(
+                upstreamUrl = server.url("").toString(),
+                username = "alice",
+                authKey = "badkey",
+                listenPort = 8080,
+                proxyEnabled = true,
+                booxWhitelistConfirmed = true
+            )
+        }
+
+        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder())
+        val result = flusher.flushAll()
+        assertTrue(result is FlushOutcome.NonRetryableFailure)
+        assertEquals(1, queue.count())
+    }
+}
