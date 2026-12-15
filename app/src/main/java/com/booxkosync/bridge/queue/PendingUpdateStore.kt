@@ -37,6 +37,7 @@ interface UpdateQueueStore {
     fun listPending(): List<QueuedUpdate>
     fun findLatestForDocument(document: String, authUser: String?): QueuedUpdate?
     fun remove(id: Long): Int
+    fun removeByDocument(document: String, authUser: String?): Int
     fun recordAttemptFailure(id: Long, error: String)
     fun count(): Int
 }
@@ -179,6 +180,24 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     override fun remove(id: Long): Int {
         val db = writableDatabase
         db.delete(TABLE_PENDING, "id = ?", arrayOf(id.toString()))
+        return countLocked(db)
+    }
+
+    @Synchronized
+    override fun removeByDocument(document: String, authUser: String?): Int {
+        val db = writableDatabase
+        val normalizedDoc = document.lowercase()
+        if (normalizedDoc.isNotBlank()) {
+            if (authUser != null) {
+                db.delete(
+                    TABLE_PENDING,
+                    "document = ? AND (auth_user = ? OR auth_user IS NULL)",
+                    arrayOf(normalizedDoc, authUser)
+                )
+            } else {
+                db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
+            }
+        }
         return countLocked(db)
     }
 

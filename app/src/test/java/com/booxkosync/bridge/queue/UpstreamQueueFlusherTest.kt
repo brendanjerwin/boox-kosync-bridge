@@ -70,6 +70,13 @@ class InMemoryUpdateQueueStore : UpdateQueueStore {
     }
 
     @Synchronized
+    override fun removeByDocument(document: String, authUser: String?): Int {
+        val doc = document.lowercase()
+        items.removeAll { it.document == doc && (authUser == null || it.authUser == null || it.authUser == authUser) }
+        return items.size
+    }
+
+    @Synchronized
     override fun recordAttemptFailure(id: Long, error: String) {
         val idx = items.indexOfFirst { it.id == id }
         if (idx >= 0) {
