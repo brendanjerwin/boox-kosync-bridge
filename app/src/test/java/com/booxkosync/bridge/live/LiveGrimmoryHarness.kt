@@ -1,5 +1,6 @@
 package com.booxkosync.bridge.live
 
+import com.booxkosync.bridge.contract.GrimmoryContract
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.hash.PartialMd5Hasher
@@ -69,7 +70,7 @@ object LiveGrimmoryHarness {
 
         val grimmoryRoot = lensEnv["GRIMMORY_BASE_URL"]?.trim()?.trimEnd('/')
             ?: error("GRIMMORY_BASE_URL missing in $GRIMMORY_ACCOUNT_ENV_FILE")
-        val canonicalKosyncUrl = "$grimmoryRoot${GeneratedKosyncContract.ROUTE_PREFIX}"
+        val canonicalKosyncUrl = "$grimmoryRoot${GrimmoryContract.ROUTE_PREFIX}"
 
         val kosyncUser = kosyncEnv["KOSYNC_USER"] ?: error("KOSYNC_USER missing")
         val kosyncPassword = kosyncEnv["KOSYNC_PASSWORD"] ?: error("KOSYNC_PASSWORD missing")
@@ -84,28 +85,52 @@ object LiveGrimmoryHarness {
 
         // ---------------------------------------------------------------------
         // 1. [KOSYNC_CREDS] Verify app's OkHttpUpstreamForwarder.verifyCredentials
-        //    across all plausible user-entered base URLs.
+        //    is strictly generic: canonical /api/koreader and pasted
+        //    /api/koreader/users/auth succeed; wrong paths (/api/kosync,
+        //    /api/v1, bare root) fail explicitly with zero brand rewriting.
         // ---------------------------------------------------------------------
-        val testUrls = listOf(
-            "api/v1 (on-device failing input)" to "$grimmoryRoot/api/v1",
-            "server root" to grimmoryRoot,
-            "pasted /api/koreader/users/auth" to "$canonicalKosyncUrl/users/auth",
-            "canonical /api/koreader" to canonicalKosyncUrl
+        val canonicalRes = OkHttpUpstreamForwarder.verifyCredentials(
+            baseUrl = canonicalKosyncUrl,
+            username = kosyncUser,
+            authKey = kosyncAuthKey
         )
-        for ((label, enteredUrl) in testUrls) {
+        println("[KOSYNC_CREDS] verifyCredentials(canonical /api/koreader -> '$canonicalKosyncUrl') => $canonicalRes")
+        check(canonicalRes is AuthTestResult.Success && canonicalRes.normalizedBaseUrl == null) {
+            "[KOSYNC_CREDS] canonical verifyCredentials failed: $canonicalRes"
+        }
+
+        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(
+            baseUrl = "$canonicalKosyncUrl/users/auth",
+            username = kosyncUser,
+            authKey = kosyncAuthKey
+        )
+        println("[KOSYNC_CREDS] verifyCredentials(pasted /users/auth -> '$canonicalKosyncUrl/users/auth') => $pastedRes")
+        check(pastedRes is AuthTestResult.Success && pastedRes.normalizedBaseUrl == canonicalKosyncUrl) {
+            "[KOSYNC_CREDS] pasted verifyCredentials failed: $pastedRes"
+        }
+
+        for ((label, wrongUrl, expectedToken) in listOf(
+            Triple("wrong /api/kosync", "$grimmoryRoot/api/kosync", "401"),
+            Triple("wrong /api/v1", "$grimmoryRoot/api/v1", "401"),
+            Triple("bare root HTML", grimmoryRoot, "HTML instead of KOSync JSON")
+        )) {
             val res = OkHttpUpstreamForwarder.verifyCredentials(
-                baseUrl = enteredUrl,
+                baseUrl = wrongUrl,
                 username = kosyncUser,
                 authKey = kosyncAuthKey
             )
-            println("[KOSYNC_CREDS] verifyCredentials($label -> '$enteredUrl') => $res")
-            check(res is AuthTestResult.Success) {
-                "[KOSYNC_CREDS] verifyCredentials failed for $label ($enteredUrl): $res"
+            println("[KOSYNC_CREDS] verifyCredentials($label -> '$wrongUrl') => $res")
+            check(res is AuthTestResult.Failure) {
+                "[KOSYNC_CREDS] Expected generic Failure for $label ($wrongUrl), got $res"
             }
-            if (enteredUrl != canonicalKosyncUrl) {
-                check(res.resolvedBaseUrl == canonicalKosyncUrl) {
-                    "Expected resolvedBaseUrl='$canonicalKosyncUrl', got '${res.resolvedBaseUrl}'"
-                }
+            check(res.normalizedBaseUrl == null) {
+                "[KOSYNC_CREDS] Must not rewrite $label, got normalizedBaseUrl=${res.normalizedBaseUrl}"
+            }
+            check(res.message.contains(expectedToken)) {
+                "[KOSYNC_CREDS] Expected '$expectedToken' in diagnostic for $label: ${res.message}"
+            }
+            check(!res.message.contains(kosyncAuthKey)) {
+                "[KOSYNC_CREDS] Auth key leaked in diagnostic!"
             }
         }
 
@@ -303,8 +328,8 @@ object LiveGrimmoryHarness {
                 // Non-destructive PUT round-trip: identical percentage & progress
                 // (so readStatus and Hardcover sync do not change), distinct device marker,
                 // then immediately restored in finally{}.
-                val markerDevice = "BooxBridge-v012-Verify"
-                val markerDeviceId = "boox-bridge-verify-v012"
+                val markerDevice = "BooxBridge-v013-Verify"
+                val markerDeviceId = "boox-bridge-verify-v013"
                 val verifyPayload = JSONObject()
                     .put("document", targetBookHash)
                     .put("percentage", origPct)

@@ -49,14 +49,14 @@ sealed class UpstreamOutcome {
 sealed class AuthTestResult {
     data class Success(
         val detail: String,
-        /** Non-null when normalization or discovery resolved a different canonical base URL. */
-        val resolvedBaseUrl: String? = null
+        /** Non-null only when protocol-level normalization stripped a pasted KOSync endpoint suffix. */
+        val normalizedBaseUrl: String? = null
     ) : AuthTestResult()
 
     data class Failure(
         val message: String,
-        /** Non-null when discovery identified a different canonical base URL on the same origin. */
-        val suggestedBaseUrl: String? = null
+        /** Non-null only when protocol-level normalization stripped a pasted KOSync endpoint suffix. */
+        val normalizedBaseUrl: String? = null
     ) : AuthTestResult()
 }
 
@@ -139,88 +139,17 @@ class OkHttpUpstreamForwarder(
             "content-length"
         )
 
-        private const val DISCOVERY_TIMEOUT_MS = 1_500L
-        private const val MAX_DISCOVERY_BYTES = 128 * 1024L
-
         /**
-         * Credential-free, same-origin KOSync endpoint discovery (mirroring
-         * Kobalt's `Transport::discoverServer`).
-         *
-         * Probes `<root>/` with `Accept: text/html`, NO auth headers, NO cookies,
-         * NO redirects, a 1.5s timeout, and a 128 KiB read cap. If the page
-         * identifies a known KOSync host (e.g. `<title>Grimmory</title>` →
-         * `/api/koreader`, `<title>BookOrbit</title>` → `/api/v1/koreader`),
-         * returns the resolved same-origin base URL; otherwise returns null so
-         * generic KOSync servers are left untouched.
-         */
-        fun discoverKosyncEndpoint(
-            enteredUrl: String,
-            client: OkHttpClient = defaultClient()
-        ): String? {
-            val normalized = KosyncProtocol.normalizeBaseUrl(enteredUrl)
-            if (normalized.isEmpty()) return null
-
-            // Official reference server needs no HTML probe.
-            val lower = normalized.lowercase()
-            if (lower == "https://sync.koreader.rocks" || lower == "https://sync.koreader.rocks:443") {
-                return null
-            }
-
-            val probeClient = client.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .connectTimeout(DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .readTimeout(DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .writeTimeout(DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .build()
-
-            for (root in KosyncProtocol.discoveryRootCandidates(normalized)) {
-                val probeUrl = "$root/"
-                val request = try {
-                    Request.Builder()
-                        .url(probeUrl)
-                        .get()
-                        .header("Accept", "text/html")
-                        .build()
-                } catch (_: IllegalArgumentException) {
-                    continue
-                }
-
-                val html = try {
-                    probeClient.newCall(request).execute().use { response ->
-                        if (response.code != 200) return@use null
-                        val source = response.body?.source() ?: return@use null
-                        source.request(MAX_DISCOVERY_BYTES)
-                        val bytes = source.buffer.clone().readByteArray(
-                            minOf(source.buffer.size, MAX_DISCOVERY_BYTES)
-                        )
-                        bytes.toString(Charsets.UTF_8)
-                    }
-                } catch (_: Exception) {
-                    null
-                } ?: continue
-
-                val prefix = KosyncProtocol.parseDiscoveredRoutePrefixFromHtml(html)
-                if (prefix != null) {
-                    return KosyncProtocol.normalizeBaseUrl("$root$prefix")
-                }
-            }
-            return null
-        }
-
-        /**
-         * Verifies candidate upstream URL + KOSync credentials via GET /users/auth.
+         * Verifies candidate upstream URL + KOSync credentials via a single
+         * `GET <normalizedBaseUrl>/users/auth` request.
          *
          * Routes through the exact same private [execute] builder used by
          * [OkHttpUpstreamForwarder.forward] so Test and sync paths cannot
-         * diverge.
-         *
-         * If the direct GET `<normalized>/users/auth` does not return a valid
-         * KOSync auth response (for example, the user entered a server root
-         * hitting an SPA HTML fallback, or `/api/v1` hitting Grimmory's JWT
-         * filter and getting a deceptive 401), performs credential-free
-         * same-origin endpoint discovery via [discoverKosyncEndpoint] and
-         * retries once at the discovered KOSync endpoint on the same origin.
+         * diverge. Strictly generic: performs zero server-brand discovery
+         * probes and never rewrites arbitrary base URLs (only strips pasted
+         * KOSync protocol endpoint suffixes via [KosyncProtocol.normalizeBaseUrl]).
+         * Failures always include the exact URL hit, status code, and a response
+         * snippet (never the auth key) so a wrong base URL is self-evident.
          */
         fun verifyCredentials(
             baseUrl: String,
@@ -239,70 +168,38 @@ class OkHttpUpstreamForwarder(
             val normalized = KosyncProtocol.normalizeBaseUrl(baseUrl)
             val normalizedChanged = normalized.isNotEmpty() && normalized != rawTrimmed
 
-            val initialOutcome = executeAuthCheck(client, normalized, credentials)
-            if (isValidAuthOutcome(initialOutcome, username)) {
+            val outcome = execute(
+                client = client,
+                baseUrl = normalized,
+                request = UpstreamRequest(
+                    method = "GET",
+                    pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
+                    accept = KosyncProtocol.acceptHeader(null)
+                ),
+                auth = credentials
+            )
+
+            if (outcome is UpstreamOutcome.HttpResponse &&
+                KosyncProtocol.isAuthResponseValid(
+                    outcome.statusCode,
+                    outcome.body.toString(Charsets.UTF_8),
+                    username
+                )
+            ) {
                 return AuthTestResult.Success(
                     detail = if (normalizedChanged) {
-                        "Authenticated (HTTP 200) — normalized endpoint to $normalized"
+                        "Authenticated (HTTP 200) — normalized base URL to $normalized"
                     } else {
                         "Authenticated (HTTP 200)"
                     },
-                    resolvedBaseUrl = normalized.takeIf { normalizedChanged }
+                    normalizedBaseUrl = normalized.takeIf { normalizedChanged }
                 )
             }
 
-            // Direct auth did not succeed (e.g. SPA HTML on server root, 404/405,
-            // or deceptive 401 on a non-KOSync /api/v1 JWT route). Never probe on
-            // redirects (3xx) or transient server errors (5xx/429).
-            if (initialOutcome is UpstreamOutcome.HttpResponse &&
-                shouldAttemptEndpointDiscovery(initialOutcome.statusCode)
-            ) {
-                val discovered = discoverKosyncEndpoint(normalized, client)
-                if (discovered != null && discovered != normalized) {
-                    val retryOutcome = executeAuthCheck(client, discovered, credentials)
-                    if (isValidAuthOutcome(retryOutcome, username)) {
-                        return AuthTestResult.Success(
-                            detail = "Authenticated (HTTP 200) — resolved endpoint to $discovered",
-                            resolvedBaseUrl = discovered
-                        )
-                    }
-                    val failureMsg = formatAuthFailure(discovered, username, retryOutcome)
-                    return AuthTestResult.Failure(
-                        message = "Resolved KOSync endpoint from $normalized to $discovered, then: $failureMsg",
-                        suggestedBaseUrl = discovered
-                    )
-                }
-            }
-
             return AuthTestResult.Failure(
-                message = formatAuthFailure(normalized, username, initialOutcome),
-                suggestedBaseUrl = normalized.takeIf { normalizedChanged }
+                message = formatAuthFailure(normalized, username, outcome),
+                normalizedBaseUrl = normalized.takeIf { normalizedChanged }
             )
-        }
-
-        private fun executeAuthCheck(
-            client: OkHttpClient,
-            baseUrl: String,
-            credentials: WireCredentials
-        ): UpstreamOutcome = execute(
-            client = client,
-            baseUrl = baseUrl,
-            request = UpstreamRequest(
-                method = "GET",
-                pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
-                accept = KosyncProtocol.acceptHeader(null)
-            ),
-            auth = credentials
-        )
-
-        private fun shouldAttemptEndpointDiscovery(statusCode: Int): Boolean {
-            return statusCode == 200 || statusCode == 401 || statusCode == 404 || statusCode == 405
-        }
-
-        private fun isValidAuthOutcome(outcome: UpstreamOutcome, username: String): Boolean {
-            if (outcome !is UpstreamOutcome.HttpResponse) return false
-            val bodyText = outcome.body.toString(Charsets.UTF_8)
-            return KosyncProtocol.isAuthResponseValid(outcome.statusCode, bodyText, username)
         }
 
         private fun formatAuthFailure(
@@ -310,9 +207,9 @@ class OkHttpUpstreamForwarder(
             username: String,
             outcome: UpstreamOutcome
         ): String {
-            // Full URL actually hit — included in failure messages so a 401 or
-            // misconfigured path is immediately diagnosable on-device. The auth
-            // key is never included in any message.
+            // Full URL actually hit — included in failure messages so a wrong
+            // base URL or rejected credential pair is self-evident on-device.
+            // The auth key is never included in any message.
             val fullUrl = try {
                 KosyncProtocol.buildUpstreamUrl(
                     KosyncProtocol.normalizeBaseUrl(baseUrl),
@@ -323,7 +220,7 @@ class OkHttpUpstreamForwarder(
             }
 
             return when (outcome) {
-                is UpstreamOutcome.NetworkError -> "Network error: ${outcome.message}"
+                is UpstreamOutcome.NetworkError -> "Network error on GET $fullUrl: ${outcome.message}"
                 is UpstreamOutcome.HttpResponse -> {
                     val bodyText = outcome.body.toString(Charsets.UTF_8)
                     val trimmedBody = bodyText.trim()
@@ -335,31 +232,23 @@ class OkHttpUpstreamForwarder(
                     when {
                         outcome.statusCode == 200 && looksLikeHtml ->
                             "HTTP 200 returned HTML instead of KOSync JSON from GET $fullUrl — " +
-                                "this looks like a web UI root rather than a KOSync API endpoint " +
-                                "(e.g. append ${GeneratedKosyncContract.ROUTE_PREFIX} for Grimmory)"
-                        outcome.statusCode == 401 -> {
-                            val wrongApiHint = if (
-                                fullUrl.contains("/api/v1/", ignoreCase = true) &&
-                                !fullUrl.endsWith("${GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX}${GeneratedKosyncContract.AUTH_PATH}", ignoreCase = true)
-                            ) {
-                                " Note: /api/v1 is usually a REST API prefix, not KOSync " +
-                                    "(Grimmory uses ${GeneratedKosyncContract.ROUTE_PREFIX})."
-                            } else {
-                                ""
-                            }
+                                "check the configured base URL path. Response: $bodySnippet"
+                        outcome.statusCode == 401 ->
                             "Unauthorized (HTTP 401) from GET $fullUrl as user '$username' — " +
-                                "the server rejected this username / KOReader-sync password pair.$wrongApiHint " +
+                                "server rejected the credentials or endpoint path. " +
                                 "Server response: $bodySnippet"
-                        }
                         outcome.statusCode == 403 ->
-                            "Forbidden (HTTP 403) from GET $fullUrl — KOSync may be disabled for this user"
+                            "Forbidden (HTTP 403) from GET $fullUrl — KOSync may be disabled for this user. " +
+                                "Server response: $bodySnippet"
                         outcome.statusCode in 300..399 ->
-                            "HTTP ${outcome.statusCode} redirect rejected — use the final HTTPS base URL"
+                            "HTTP ${outcome.statusCode} redirect rejected from GET $fullUrl — " +
+                                "use the final HTTPS base URL"
                         outcome.statusCode == 404 ->
-                            "HTTP 404 from GET $fullUrl — check base URL path " +
-                                "(e.g. ${GeneratedKosyncContract.ROUTE_PREFIX} for Grimmory)"
+                            "HTTP 404 Not Found from GET $fullUrl — check the configured base URL path. " +
+                                "Server response: $bodySnippet"
                         outcome.statusCode == 412 ->
-                            "HTTP 412 Precondition Failed — server rejected Accept header"
+                            "HTTP 412 Precondition Failed from GET $fullUrl — server rejected Accept header. " +
+                                "Server response: $bodySnippet"
                         else ->
                             "Unexpected HTTP ${outcome.statusCode} from GET $fullUrl: ${bodySnippet.take(120)}"
                     }

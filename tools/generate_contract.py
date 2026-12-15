@@ -18,13 +18,13 @@ a hand-written mock that encoded the app's own assumptions about the KOSync
 protocol, so two auth bugs shipped behind a green suite. The guard for that
 CLASS of bug is to make drift structurally impossible where feasible:
 
-1. Every extractable wire constant the PRODUCTION code uses — Grimmory's
-   route prefix, endpoint paths, header names, progress DTO field names,
-   auth user field, PLUS the client/reference-server Accept value, auth OK
-   body, user-create success status, and healthcheck route/body — is
-   generated into `app/src/main/.../GeneratedKosyncContract.kt` and
-   referenced by production code. There is no hand-written second copy to
-   drift.
+1. Every extractable generic protocol wire constant the PRODUCTION code uses
+   — endpoint paths, header names, progress DTO field names, auth user field,
+   PLUS the client/reference-server Accept value, auth OK body, user-create
+   success status, and healthcheck route/body — is generated into
+   `app/src/main/.../GeneratedKosyncContract.kt` and referenced by production
+   code. There is no hand-written second copy to drift, and ZERO server-brand
+   route prefixes or HTML titles enter production code (see POSTMORTEM.md v0.1.3).
 2. Counterparty consistency is cross-checked at generation time: headers,
    routes, Accept value, auth response fields, and PUT-acknowledgement
    fields extracted from Grimmory, KOReader, koreader-sync-server, and
@@ -102,6 +102,8 @@ KOBALT_FILES = {
     "kosync": "src/sync/kosync.cpp",
     "transport": "src/sync/kosync_transport.cpp",
     "progress": "src/sync/kosync_progress.cpp",
+    "navigator": "src/reading/document_navigator.cpp",
+    "reading_progress": "src/reading/reading_progress.cpp",
 }
 
 # Test-only fixture account. The stub "stores" MD5(fixture password) exactly
@@ -406,8 +408,9 @@ def main() -> int:
     require("authenticationCheckFilter", security_chain_block, "koreaderSecurityChain installing AuthenticationCheckFilter")
     require("HttpServletResponse.SC_UNAUTHORIZED", g["auth_check_filter"], "AuthenticationCheckFilter sending 401")
 
-    # Grimmory HTML root title (used by credential-free endpoint discovery when
-    # a user enters the server root or /api/v1 instead of /api/koreader).
+    # Grimmory HTML root title (TEST FIXTURE ONLY — never emitted to production
+    # code; models Grimmory's SPA HTML fallback in GrimmoryStubDispatcher so
+    # tests verify the app performs zero discovery probes or URL rewrites).
     grimmory_html_title = extract(
         r'<title>\s*([^<]+?)\s*</title>',
         g["index_html"],
@@ -572,25 +575,18 @@ def main() -> int:
         kb["progress"],
         "Kobalt missingProgress matching Grimmory no-progress 404 message",
     )
-    # Cross-check Kobalt's credential-free HTML title discovery paths
-    kb_grimmory_path = extract(
-        r'grimmoryPath\s*=\s*QStringLiteral\("([^"]+)"\)',
-        kb["transport"],
-        "Kobalt Grimmory discovery route prefix",
+    # Kobalt truncates progress percentages toward zero (floor for non-negative
+    # fractions and integer page division), matching KosyncProtocol.fractionToTruncatedPercent.
+    require(
+        "int(fraction.toDouble() * 100)",
+        kb["navigator"],
+        "Kobalt document_navigator truncating fraction to integer percent",
     )
-    require_equal(kb_grimmory_path, route_prefix, "Grimmory discovery prefix (Kobalt vs Grimmory)")
-    bookorbit_route_prefix = extract(
-        r'bookorbitPath\s*=\s*QStringLiteral\("([^"]+)"\)',
-        kb["transport"],
-        "Kobalt BookOrbit discovery route prefix",
+    require(
+        "int(100 * (qint64(qBound(0, page, pages - 1)) + 1) / pages)",
+        kb["reading_progress"],
+        "Kobalt pageProgressPercent truncating page ratio to integer percent",
     )
-    kb_brand_a, kb_brand_b = extract_groups(
-        r'<title>\\\\s\*\((\w+)\|(\w+)\)\\\\s\*</title>',
-        kb["transport"],
-        "Kobalt HTML title discovery brands",
-    )
-    require_equal(kb_brand_a, grimmory_html_title, "Grimmory HTML title (Kobalt vs Grimmory index.html)")
-    bookorbit_html_title = kb_brand_b
 
     # =========================================================================
     # 5. Fixture + known-answer vectors (independent MD5 implementation)
@@ -616,10 +612,6 @@ def main() -> int:
         "@@KOREADER_REF@@": KOREADER_PINNED_REF,
         "@@SYNC_SERVER_REF@@": SYNC_SERVER_PINNED_REF,
         "@@KOBALT_REF@@": KOBALT_PINNED_REF,
-        "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
-        "@@BOOKORBIT_ROUTE_PREFIX@@": kotlin_escape(bookorbit_route_prefix),
-        "@@GRIMMORY_HTML_TITLE@@": kotlin_escape(grimmory_html_title),
-        "@@BOOKORBIT_HTML_TITLE@@": kotlin_escape(bookorbit_html_title),
         "@@AUTH_PATH@@": kotlin_escape(auth_path),
         "@@CREATE_PATH@@": kotlin_escape(create_path),
         "@@PROGRESS_PUT_PATH@@": kotlin_escape(progress_put_path),
@@ -714,19 +706,14 @@ PROD_TEMPLATE = '''package com.booxkosync.bridge.kosync
 //   - Sync server (ref):    github.com/koreader/koreader-sync-server @ @@SYNC_SERVER_REF@@
 //   - Kobalt (client):      github.com/nicoverbruggen/kobalt @ @@KOBALT_REF@@
 //
-// PRODUCTION code references these constants instead of hand-writing its own
-// copies of counterparty wire constants. If any pinned counterparty changes
-// a route, header, Accept value, auth shape, healthcheck shape, or progress
-// DTO field, regenerating updates this file and every consumer at once, and
-// CI (`generate_contract.py --check`) or contract tests fail loudly.
+// PRODUCTION code references ONLY generic KOSync protocol wire constants
+// below (zero server-brand prefixes or HTML titles; see POSTMORTEM.md v0.1.3).
+// If any pinned counterparty changes a protocol route, header, Accept value,
+// auth shape, healthcheck shape, or progress DTO field, regenerating updates
+// this file and every consumer at once, and CI (`--check`) or tests fail loudly.
 // ============================================================================
 
 object GeneratedKosyncContract {
-    const val ROUTE_PREFIX = "@@ROUTE_PREFIX@@"
-    const val BOOKORBIT_ROUTE_PREFIX = "@@BOOKORBIT_ROUTE_PREFIX@@"
-    const val GRIMMORY_HTML_TITLE = "@@GRIMMORY_HTML_TITLE@@"
-    const val BOOKORBIT_HTML_TITLE = "@@BOOKORBIT_HTML_TITLE@@"
-
     const val AUTH_PATH = "@@AUTH_PATH@@"
     const val CREATE_PATH = "@@CREATE_PATH@@"
     const val PROGRESS_PUT_PATH = "@@PROGRESS_PUT_PATH@@"

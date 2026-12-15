@@ -272,58 +272,42 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // Normalize protocol-level accidents only (whitespace, trailing slash,
+        // pasted KOSync endpoint suffixes like /users/auth); never rewrite
+        // arbitrary server paths or probe server brands.
         val normalizedUrl = KosyncProtocol.normalizeBaseUrl(rawUrl)
-        btnSaveConfig.isEnabled = false
-        showConfigFeedback("Resolving endpoint and saving configuration…")
 
-        val appCtx = applicationContext
+        configStore.saveSettings(
+            upstreamUrl = normalizedUrl,
+            username = username,
+            newPlaintextPassword = password.ifEmpty { null },
+            listenPort = port
+        )
+
+        if (normalizedUrl != rawUrl) {
+            edtUpstreamUrl.setText(normalizedUrl)
+        }
+
+        // Never leave plaintext password lingering in the input field once hashed
+        edtSyncPassword.setText("")
+        edtSyncPassword.hint = if (configStore.getConfig().hasAuthKey) {
+            "Saved (MD5 stored — leave blank to keep)"
+        } else {
+            "Enter KOReader-sync password"
+        }
+
+        KosyncProxyService.restart(this)
+
         ioExecutor.execute {
-            val resolvedUrl = if (normalizedUrl.isNotEmpty()) {
-                OkHttpUpstreamForwarder.discoverKosyncEndpoint(normalizedUrl) ?: normalizedUrl
-            } else {
-                ""
-            }
-
-            configStore.saveSettings(
-                upstreamUrl = resolvedUrl,
-                username = username,
-                newPlaintextPassword = password.ifEmpty { null },
-                listenPort = port
-            )
-
-            KosyncProxyService.restart(appCtx)
-
-            val queued = runCatching { SqlitePendingUpdateStore(appCtx).use { it.count() } }.getOrDefault(0)
-            if (queued > 0 && resolvedUrl.isNotEmpty()) {
-                UpstreamFlushWorker.enqueue(appCtx, ExistingWorkPolicy.REPLACE)
-            }
-
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                btnSaveConfig.isEnabled = true
-
-                if (resolvedUrl != rawUrl) {
-                    edtUpstreamUrl.setText(resolvedUrl)
-                }
-
-                // Never leave plaintext password lingering in the input field once hashed
-                edtSyncPassword.setText("")
-                edtSyncPassword.hint = if (configStore.getConfig().hasAuthKey) {
-                    "Saved (MD5 stored — leave blank to keep)"
-                } else {
-                    "Enter KOReader-sync password"
-                }
-
-                val resolvedNote = if (resolvedUrl.isNotEmpty() && resolvedUrl != rawUrl.trimEnd('/')) {
-                    " (resolved KOSync URL to $resolvedUrl)"
-                } else {
-                    ""
-                }
-                val httpWarn = if (resolvedUrl.startsWith("http://")) " (Note: cleartext HTTP)" else ""
-                showConfigFeedback("Saved$resolvedNote and restarted proxy on 127.0.0.1:$port$httpWarn")
-                refreshProxyCard()
+            val queued = runCatching { SqlitePendingUpdateStore(this).use { it.count() } }.getOrDefault(0)
+            if (queued > 0 && normalizedUrl.isNotEmpty()) {
+                UpstreamFlushWorker.enqueue(this, ExistingWorkPolicy.REPLACE)
             }
         }
+
+        val httpWarn = if (normalizedUrl.startsWith("http://")) " (Note: cleartext HTTP)" else ""
+        showConfigFeedback("Saved and restarted proxy on 127.0.0.1:$port$httpWarn")
+        refreshProxyCard()
     }
 
     private fun testUpstreamConnection() {
@@ -355,19 +339,11 @@ class MainActivity : AppCompatActivity() {
                 btnTestUpstream.isEnabled = true
                 when (result) {
                     is AuthTestResult.Success -> {
-                        val resolved = result.resolvedBaseUrl
-                        if (resolved != null) {
-                            edtUpstreamUrl.setText(resolved)
-                            showConfigFeedback("OK: ${result.detail}. URL updated above — tap Save & Restart to apply.")
-                        } else {
-                            showConfigFeedback("OK: ${result.detail}")
-                        }
+                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it) }
+                        showConfigFeedback("OK: ${result.detail}")
                     }
                     is AuthTestResult.Failure -> {
-                        val suggested = result.suggestedBaseUrl
-                        if (suggested != null) {
-                            edtUpstreamUrl.setText(suggested)
-                        }
+                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it) }
                         showConfigFeedback("Failed: ${result.message}")
                     }
                 }

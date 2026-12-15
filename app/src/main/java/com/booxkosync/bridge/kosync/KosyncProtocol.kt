@@ -1,7 +1,7 @@
 package com.booxkosync.bridge.kosync
 
 import org.json.JSONObject
-import kotlin.math.roundToInt
+import java.math.BigDecimal
 
 /**
  * Standard KOSync wire protocol helpers and percentage-to-Onyx mapping.
@@ -197,6 +197,26 @@ object KosyncProtocol {
     }
 
     /**
+     * Converts a finite reading-progress fraction in `[0.0, 1.0]` to a whole
+     * percentage `[0, 100]` by truncation (floor), matching Kobalt's reader
+     * display (`document_navigator.cpp: int(fraction.toDouble() * 100)` and
+     * `reading_progress.cpp: int(100 * (page + 1) / pages)`).
+     *
+     * Uses [BigDecimal.valueOf] decimal scaling so exact fractions like `0.29`,
+     * `0.57`, and `0.58` (`29/50`) do not underflow by 1% due to IEEE-754
+     * binary64 multiplication (`0.58 * 100.0 == 57.99999999999999`).
+     *
+     * Single conversion point shared by [mapPercentageToOnyx] and
+     * [formatPercentLabel] so Onyx library rows and Bridge status labels
+     * cannot diverge on rounding mode.
+     */
+    fun fractionToTruncatedPercent(fraction: Double): Int {
+        val clamped = fraction.coerceIn(0.0, 1.0)
+        if (clamped <= 0.0) return 0
+        return BigDecimal.valueOf(clamped).movePointRight(2).toInt().coerceIn(0, 100)
+    }
+
+    /**
      * Maps KOSync fractional progress (0.0..1.0) and optional epoch-second timestamp
      * into Onyx Metadata columns (readingStatus, progress, lastAccess ms).
      *
@@ -226,7 +246,7 @@ object KosyncProtocol {
                 lastAccessMs = lastAccessMs
             )
         } else {
-            val pctInt = (clamped * 100.0).roundToInt().coerceIn(1, 99)
+            val pctInt = fractionToTruncatedPercent(clamped).coerceIn(1, 99)
             OnyxProgressMapping(
                 readingStatus = STATUS_READING,
                 progressText = "$pctInt/100",
@@ -235,26 +255,14 @@ object KosyncProtocol {
         }
     }
 
-    private val DISCOVERY_TITLE_REGEX = Regex(
-        """<title>\s*(${Regex.escape(GeneratedKosyncContract.GRIMMORY_HTML_TITLE)}|${Regex.escape(GeneratedKosyncContract.BOOKORBIT_HTML_TITLE)})\s*</title>""",
-        RegexOption.IGNORE_CASE
-    )
-
-    private val KNOWN_API_DISCOVERY_SUFFIXES = listOf(
-        GeneratedKosyncContract.ROUTE_PREFIX,
-        GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX,
-        "/api/v1",
-        "/api"
-    )
-
     /**
-     * Normalizes a user-supplied KOSync server base URL: trims whitespace and
-     * trailing slashes, and strips any accidentally pasted KOSync endpoint
-     * suffix (`/users/auth`, `/users/create`, `/syncs/progress`,
-     * `/syncs/progress/<doc>`, `/healthcheck`).
+     * Normalizes a user-supplied KOSync server base URL: trims whitespace,
+     * query/fragment, and trailing slashes, and strips any accidentally pasted
+     * KOSync protocol endpoint suffix (`/users/auth`, `/users/create`,
+     * `/syncs/progress`, `/syncs/progress/<doc>`, `/healthcheck`).
      *
-     * Remains 100% generic: never appends a server-specific prefix like
-     * `/api/koreader` blindly.
+     * Strictly server-brand-agnostic: never rewrites arbitrary base paths or
+     * appends server-specific prefixes. The user owns the server's base URL.
      */
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
@@ -291,53 +299,6 @@ object KosyncProtocol {
         }
 
         return trimmed
-    }
-
-    /**
-     * Derives candidate same-origin web-root base URLs to probe during
-     * credential-free endpoint discovery (mirroring Kobalt's `discoverServer`).
-     *
-     * Strips known API path suffixes (`/api/koreader`, `/api/v1/koreader`,
-     * `/api/v1`, `/api`) so e.g. `https://host/api/v1` probes `https://host/`
-     * and `https://host/books/api/v1` probes `https://host/books/` then
-     * `https://host/`. Always preserves exact `scheme://host[:port]`.
-     */
-    fun discoveryRootCandidates(normalizedBaseUrl: String): List<String> {
-        val clean = normalizeBaseUrl(normalizedBaseUrl)
-        val schemeIdx = clean.indexOf("://")
-        if (schemeIdx < 0) return emptyList()
-        val pathStart = clean.indexOf('/', schemeIdx + 3)
-        val origin = if (pathStart >= 0) clean.substring(0, pathStart) else clean
-        var path = if (pathStart >= 0) clean.substring(pathStart) else ""
-
-        for (suffix in KNOWN_API_DISCOVERY_SUFFIXES) {
-            if (path.equals(suffix, ignoreCase = true) || path.endsWith(suffix, ignoreCase = true)) {
-                path = path.substring(0, path.length - suffix.length)
-                break
-            }
-        }
-
-        val candidates = LinkedHashSet<String>()
-        val strippedRoot = (origin + path).trimEnd('/')
-        if (strippedRoot.isNotEmpty()) candidates.add(strippedRoot)
-        candidates.add(origin)
-        return candidates.toList()
-    }
-
-    /**
-     * Parses a credential-free root HTML page for known KOSync-hosting server
-     * `<title>` signatures (generated from Grimmory + Kobalt sources) and
-     * returns the matching KOSync route prefix, or null for generic servers.
-     */
-    fun parseDiscoveredRoutePrefixFromHtml(html: String): String? {
-        val brand = DISCOVERY_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1) ?: return null
-        return when {
-            brand.equals(GeneratedKosyncContract.GRIMMORY_HTML_TITLE, ignoreCase = true) ->
-                GeneratedKosyncContract.ROUTE_PREFIX
-            brand.equals(GeneratedKosyncContract.BOOKORBIT_HTML_TITLE, ignoreCase = true) ->
-                GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX
-            else -> null
-        }
     }
 
     fun buildUpstreamUrl(baseUrl: String, requestPathAndQuery: String): String {
@@ -461,7 +422,7 @@ object KosyncProtocol {
 
     fun formatPercentLabel(percentage: Double?): String {
         if (percentage == null || !percentage.isFinite()) return "?%"
-        val pct = (percentage.coerceIn(0.0, 1.0) * 100.0).roundToInt()
+        val pct = fractionToTruncatedPercent(percentage)
         return "$pct%"
     }
 }

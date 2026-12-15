@@ -9,19 +9,14 @@ package com.booxkosync.bridge.kosync
 //   - Sync server (ref):    github.com/koreader/koreader-sync-server @ 46ef6b84a3930b3f0265efac74899f2256c158f1
 //   - Kobalt (client):      github.com/nicoverbruggen/kobalt @ 288a2bdb7bb4019a6ee005e9c461b4933c4aa8cc
 //
-// PRODUCTION code references these constants instead of hand-writing its own
-// copies of counterparty wire constants. If any pinned counterparty changes
-// a route, header, Accept value, auth shape, healthcheck shape, or progress
-// DTO field, regenerating updates this file and every consumer at once, and
-// CI (`generate_contract.py --check`) or contract tests fail loudly.
+// PRODUCTION code references ONLY generic KOSync protocol wire constants
+// below (zero server-brand prefixes or HTML titles; see POSTMORTEM.md v0.1.3).
+// If any pinned counterparty changes a protocol route, header, Accept value,
+// auth shape, healthcheck shape, or progress DTO field, regenerating updates
+// this file and every consumer at once, and CI (`--check`) or tests fail loudly.
 // ============================================================================
 
 object GeneratedKosyncContract {
-    const val ROUTE_PREFIX = "/api/koreader"
-    const val BOOKORBIT_ROUTE_PREFIX = "/api/v1/koreader"
-    const val GRIMMORY_HTML_TITLE = "Grimmory"
-    const val BOOKORBIT_HTML_TITLE = "BookOrbit"
-
     const val AUTH_PATH = "/users/auth"
     const val CREATE_PATH = "/users/create"
     const val PROGRESS_PUT_PATH = "/syncs/progress"

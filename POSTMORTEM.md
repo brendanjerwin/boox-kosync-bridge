@@ -1,6 +1,6 @@
-# Postmortem — v0.1.0 auth failures, and the v0.1.1 guards
+# Postmortem — v0.1.0 auth failures, and the v0.1.1–v0.1.3 guards
 
-Date: 2026-12-15. Scope: Boox KOSync Bridge v0.1.0 → v0.1.1.
+Date: 2026-12-15. Scope: Boox KOSync Bridge v0.1.0 → v0.1.3.
 
 Governing engineering rule for everything below: *whenever a bug
 happens, the right answer is always to make it impossible for that kind of
@@ -162,8 +162,9 @@ target URL, username sent, and server response body all discarded.
   names (`GeneratedKosyncContract.HEADER_USER` / `HEADER_KEY`).
 - **Undiagnosable 401s.** A Test 401 now reports `GET <fullUrl>`, the
   username sent, and a snippet of the server's response body (or `(empty)`),
-  while never printing the auth key. A 404 hint references
-  `GeneratedKosyncContract.ROUTE_PREFIX`.
+  while never printing the auth key. (A v0.1.1 404 hint that referenced
+  `GeneratedKosyncContract.ROUTE_PREFIX` was removed in v0.1.3 under the
+  genericity ruling; see Addendum v0.1.3.)
 
 **Bug class:** *hand-written encodings of counterparty protocol contracts,
 duplicated across paths, free to diverge, with undiagnosable failures.*
@@ -208,13 +209,15 @@ equality checks (exiting non-zero with zero output if any pattern is
 missing or any two counterparties disagree), and emits two files:
 
 - `app/src/main/java/com/booxkosync/bridge/kosync/GeneratedKosyncContract.kt`
-  — every extractable wire constant consumed directly by production code:
-  `ROUTE_PREFIX`, `AUTH_PATH`, `CREATE_PATH`, `PROGRESS_PUT_PATH`,
+  — every extractable generic protocol wire constant consumed directly by
+  production code: `AUTH_PATH`, `CREATE_PATH`, `PROGRESS_PUT_PATH`,
   `PROGRESS_GET_PATH_TEMPLATE`, `HEALTHCHECK_PATH`, `HEADER_USER`,
   `HEADER_KEY`, `ACCEPT_V1`, `AUTH_OK_FIELD/VALUE`, `AUTH_USER_FIELD`,
   `CREATE_SUCCESS_STATUS`, `HEALTHCHECK_STATE_FIELD/VALUE`, and all six
   `KoreaderProgress` DTO `FIELD_*` constants. Every single constant is
-  consumed by production code; none is unused.
+  consumed by production code; none is unused. (Server-brand constants such
+  as `ROUTE_PREFIX` and `HTML_TITLE` were removed from production generation
+  in v0.1.3 and live exclusively in the test fixture `GrimmoryContract.kt`.)
 - `app/src/test/java/com/booxkosync/bridge/contract/GrimmoryContract.kt`
   — fixture constants, independent Python `hashlib` MD5 known-answer
   vectors (including a non-ASCII UTF-8 vector `"café-pässwörd-日本語"`),
@@ -422,10 +425,146 @@ compatibility):**
   will not auto-discover; it falls back cleanly to the explicit URL +
   `/api/v1`/HTML diagnostic messages.
 
-## Follow-ups (v0.1.3)
+## Addendum (v0.1.3) — Genericity ruling & Kobalt-matching percentage truncation
+
+### Part A — Genericity ruling: removing server-brand URL discovery
+
+**Design ruling.** Confirming that the on-device Boox
+configuration had carried a wrong base URL (`/api/kosync`) and accepted that
+as a configuration mistake. He explicitly reversed the brand-coupled URL
+rewriting added in v0.1.2:
+
+> *"I don't want this app to have Grimmory specific URL editing. That needs
+> to be generic."*
+
+**What was removed and why:**
+- **Production brand constants (`tools/generate_contract.py` → `GeneratedKosyncContract.kt`):**
+  removed `ROUTE_PREFIX` (`"/api/koreader"`), `BOOKORBIT_ROUTE_PREFIX`
+  (`"/api/v1/koreader"`), `GRIMMORY_HTML_TITLE`, and `BOOKORBIT_HTML_TITLE`
+  from production generation, along with Kobalt HTML-title discovery
+  extraction. `GrimmoryContract.kt` in `app/src/test/` retains `ROUTE_PREFIX`
+  and `HTML_TITLE` strictly as test-fixture data so contract tests can still
+  simulate Grimmory's `/api/**` 401 and SPA HTML fallback responses.
+- **HTML probing and brand path rewriting (`KosyncProtocol.kt`, `UpstreamKosyncClient.kt`, `MainActivity.kt`):**
+  deleted `DISCOVERY_TITLE_REGEX`, `KNOWN_API_DISCOVERY_SUFFIXES`,
+  `discoveryRootCandidates`, `parseDiscoveredRoutePrefixFromHtml`,
+  `discoverKosyncEndpoint`, `shouldAttemptEndpointDiscovery`,
+  `executeAuthCheck`, `isValidAuthOutcome`, `DISCOVERY_TIMEOUT_MS`,
+  `MAX_DISCOVERY_BYTES`, and the async discovery path on `Save & Restart`.
+  Renamed `AuthTestResult` fields (`resolvedBaseUrl` / `suggestedBaseUrl`) to
+  a single `normalizedBaseUrl: String?`, populated **only** when
+  protocol-level normalization stripped a pasted KOSync endpoint suffix (or
+  query/fragment).
+- **Server-brand hints in user-facing UI and diagnostics (`UpstreamKosyncClient.kt`, `activity_main.xml`):**
+  removed all mentions of Grimmory, BookOrbit, `/api/koreader`, and `/api/v1`
+  brand coaching from failure diagnostics and the URL input hint (now
+  `https://sync.koreader.rocks or https://host/kosync-base-path`).
+
+**Resulting URL & diagnostic contract:**
+1. **The user owns the upstream base URL.** The app never guesses server
+   brands, never sends hidden root `/` discovery probes, and never rewrites
+   arbitrary paths (`/api/kosync`, `/api/v1`, `/custom-sync`, bare server
+   roots).
+2. **Protocol-generic normalization only (`KosyncProtocol.normalizeBaseUrl`).**
+   Trims whitespace, query/fragment, and trailing slashes, and strips
+   accidentally pasted KOSync protocol endpoint suffixes derived from
+   `GeneratedKosyncContract` (`/users/auth`, `/users/create`,
+   `/syncs/progress`, `/syncs/progress/<doc>`, `/healthcheck`).
+3. **Explicit, generic diagnostics (`OkHttpUpstreamForwarder.verifyCredentials`).**
+   Issues strictly **1** HTTP request (`GET <normalizedBaseUrl>/users/auth`)
+   through the single private `execute(...)` transport builder shared with
+   `forward(...)`. Every failure reports the exact `GET <fullUrl>`, HTTP
+   status, HTML-vs-JSON mismatch when applicable, and response snippet (never
+   the auth key, never a server brand name), making a wrong base URL
+   self-evident without brand coaching.
+4. **v0.1.1 security & credential-boundary architecture untouched.** Compile-time
+   credential isolation (`UpstreamRequest`, file-private `WireCredentials` /
+   `execute`), credential-free SQLite queue v2, closed 5-endpoint allowlist,
+   accept-any local auth, and `127.0.0.1`-only bind remain unchanged.
+
+### Part B — Percentage truncation alignment (matching Kobalt)
+
+**Discrepancy observed on-device.** At fraction `0.895`, Kobalt displayed
+`89%`, while the Onyx Books library and Bridge's "Last forwarded" label
+displayed `90%`.
+
+**Primary-source evidence (`nicoverbruggen/kobalt @ 288a2bdb7bb4019a6ee005e9c461b4933c4aa8cc`):**
+- `src/reading/document_navigator.cpp:313-322` (`progressPercent()`): truncates
+  fractions via `qBound(0, int(fraction.toDouble() * 100), 100)` when using
+  `book_fraction`, and delegates to `pageProgressPercent(...)` when page counts
+  are known (`// When the estimate has page counts, keep exact percentages such as 29/50.`).
+- `src/reading/reading_progress.cpp:4-19` (`pageProgressPercent()`): rounds
+  down via integer division `int(100 * (qint64(qBound(0, page, pages - 1)) + 1) / pages)`.
+
+**Structural fix (preventing divergence & IEEE-754 off-by-one):**
+- Replaced both duplicated `(x * 100.0).roundToInt()` calls in
+  `KosyncProtocol.mapPercentageToOnyx` and `KosyncProtocol.formatPercentLabel`
+  with a **single shared helper**, `KosyncProtocol.fractionToTruncatedPercent(Double)`,
+  so Onyx writes and Bridge status labels can never diverge on rounding mode.
+- Implemented truncation via `BigDecimal.valueOf(clamped).movePointRight(2).toInt()`
+  so exact fractions such as `0.29`, `0.57`, and `0.58` (`29/50`) do not
+  underflow by 1% due to IEEE-754 binary64 multiplication
+  (`0.58 * 100.0 == 57.99999999999999`), while preserving exact truncation on
+  `0.895 → 89`, `0.8999 → 89`, and `0.90 → 90`.
+- Preserved existing `1..99` clamping on Onyx reading rows and
+  `DEFAULT_FINISH_THRESHOLD = 0.995`.
+- Extended `tools/generate_contract.py` to mechanically assert both Kobalt
+  truncation expressions in `document_navigator.cpp` and `reading_progress.cpp`,
+  and pinned the boundaries (`0.895`, `0.8999`, `0.90`, `0.29`, `0.57`,
+  `29/50 = 0.58`, `0.002`, `0.994`, `0.995`, `1.0`) in
+  `KosyncProtocolTest.percentageConversionTruncatesToMatchKobaltAcrossBoundariesAndExactFractions`.
+
+### Round 3 Adversarial Review (pre-v0.1.3 release audit) — Verdict: PASS
+
+Reviewed against **both** the project's standing bug rule and the genericity
+ruling:
+
+- **(a) Bug-class impossibility (Bugs 1 & 2) preserved:**
+  - *Bug 2 (credential trust-boundary crossing):* Completely untouched from
+    Round 2 — `UpstreamRequest` has no header map or credential fields,
+    `WireCredentials` and `execute(...)` remain file-private, queue schema v2
+    is credential-free, local endpoints never read `configProvider`, and the
+    proxy remains a closed 5-endpoint surface bound strictly to `127.0.0.1`.
+  - *Bug 1 (divergent request construction / undiagnosable 401):* Simplified
+    further — `verifyCredentials` now makes a single direct call into the
+    exact same private `execute(...)` builder as `forward(...)` (no secondary
+    discovery HTTP client or retry wrapper) and always prints `GET <fullUrl>`,
+    HTTP status, username (on 401), HTML-vs-JSON detection, and response body
+    snippet without leaking `authKey`.
+- **(b) Genericity guard — structural + generation + behavioral tests:**
+  - *Structural / deterministic generation:* `tools/generate_contract.py`
+    emits **zero** server-brand route prefixes or HTML titles into
+    `app/src/main/.../GeneratedKosyncContract.kt`, enforced in CI by
+    `python3 tools/generate_contract.py --check`. Production source files
+    contain zero HTML discovery parsers, zero brand prefix tables, and zero
+    user-facing server-brand strings (`grep -iE 'grimmory|bookorbit|booklore|api/koreader|route_prefix|html_title|discover' app/src/main/`
+    matches only historical/provenance KDoc comments).
+  - *Reflection & behavioral proofs:*
+    - `KosyncProtocolTest.generatedProductionContractContainsZeroServerBrandConstants`
+      reflects over `GeneratedKosyncContract` and fails if any brand constant
+      or route prefix is re-introduced into production generation.
+    - `UpstreamKosyncClientTest.verifyCredentialsIsStrictlyGenericForUnknownServersWithZeroDiscoveryProbes`
+      and `verifyCredentialsNeverProbesOrRewritesBrandedHtmlServers` prove
+      that both an unknown server (`<title>CustomEbookVault</title>`) and a
+      branded HTML server (`<title>BookOrbit</title>`) receive strictly 1
+      request (`GET <entered>/users/auth`), zero discovery probes, zero URL
+      rewriting, and brand-free diagnostics.
+    - `GrimmoryContractTest.verifyCredentialsDoesNotRewriteWrongGrimmoryApiPathsAndReportsExact401`
+      and `verifyCredentialsDoesNotRewriteGrimmoryServerRootSpaHtmlAndReportsExactFailure`
+      prove the same against the generated Grimmory stub for `/api/kosync`,
+      `/api/v1`, and bare server root, while
+      `verifyCredentialsNormalizesPastedAuthEndpointDirectly` proves
+      protocol-level `/users/auth` stripping still works in 1 request.
+- **(c) Unpinned counterparty assumptions inventory:** No new hand-written
+  counterparty assumptions were introduced; removing the HTML `<title>`
+  heuristic actually **eliminated** the v0.1.2 HTML-title fragility listed in
+  v0.1.2's residual risk. The remaining unpinned items are unchanged from the
+  Residual risk section above.
+
+## Follow-ups (v0.1.4)
 
 - **Explicit verification of Kobalt / KOReader optional document metadata
-  pass-through.** Verified from primary sources for v0.1.3 pickup:
+  pass-through.** Verified from primary sources for v0.1.4 pickup:
   - *Kobalt* (`nicoverbruggen/kobalt @ 288a2bdb`: `src/sync/kosync_progress.h:25-28`,
     `src/sync/kosync_progress.cpp:126-154`, `src/sync/kosync.cpp:618-619`,
     and Android worker `KosyncWork.java:164-170`): when opt-in
@@ -445,10 +584,10 @@ compatibility):**
     (`KosyncProxyEngine.handlePutProgress` sending `request.body` verbatim)
     and the offline queue (`SqlitePendingUpdateStore` storing raw
     `request_body` text without re-serialization) already preserve unknown
-    fields; v0.1.3 will add explicit direct + offline-queued byte-for-byte
+    fields; v0.1.4 will add explicit direct + offline-queued byte-for-byte
     pass-through tests and contract coverage for `metadata` and arbitrary
     unknown fields.
-  - **Mandatory live verification requirement for v0.1.3:** do NOT rely
+  - **Mandatory live verification requirement for v0.1.4:** do NOT rely
     only on local stubs. Run `LiveGrimmoryHarness` (extended with metadata
     payloads on both direct and offline-queued paths) against the real
     Grimmory server using the saved KOReader-sync credentials in

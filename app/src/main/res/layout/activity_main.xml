@@ -196,7 +196,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/bg_eink_input"
-                android:hint="https://sync.koreader.rocks or https://host/api/koreader"
+                android:hint="https://sync.koreader.rocks or https://host/kosync-base-path"
                 android:inputType="textUri|textNoSuggestions"
                 android:singleLine="true"
                 android:textColor="@color/eink_fg"

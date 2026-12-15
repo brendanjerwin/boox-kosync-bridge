@@ -260,49 +260,71 @@ class GrimmoryContractTest {
     }
 
     @Test
-    fun verifyCredentialsAutoResolvesGrimmoryApiV1Deceptive401() {
-        // Reproduces the exact on-device v0.1.1 failure: user configured
-        // https://<grimmory>/api/v1 -> /api/v1/users/auth hits jwtApiSecurityChain
-        // (401 Unauthorized) even with valid KOReader-sync credentials.
-        // Credential-free discovery on "/" finds <title>Grimmory</title> and
-        // resolves to /api/koreader, succeeding with HTTP 200.
-        val apiV1Url = server.url("/api/v1").toString()
-        val expectedResolved = server.url(GrimmoryContract.ROUTE_PREFIX).toString().trimEnd('/')
+    fun verifyCredentialsDoesNotRewriteWrongGrimmoryApiPathsAndReportsExact401() {
+        // Reproduces misconfigured base URLs against Grimmory's /api/** JWT
+        // filter (/api/kosync and /api/v1). Under the v0.1.3 genericity ruling,
+        // the app MUST NOT probe "/" or rewrite the URL — it sends strictly
+        // 1 request to the configured path and surfaces the exact URL, status,
+        // and response body snippet (never the key, never brand hints).
+        for (wrongPrefix in listOf("/api/kosync", "/api/v1")) {
+            dispatcher.recordedRequests.clear()
+            val wrongUrl = server.url(wrongPrefix).toString()
 
-        val result = OkHttpUpstreamForwarder.verifyCredentials(
-            baseUrl = apiV1Url,
-            username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = GrimmoryContract.FIXTURE_STORED_MD5
-        )
-        assertTrue("expected Success after auto-resolving /api/v1, got $result", result is AuthTestResult.Success)
-        assertEquals(expectedResolved, (result as AuthTestResult.Success).resolvedBaseUrl)
-
-        // Discovery probe on "/" must carry ZERO credentials
-        val rootProbe = dispatcher.recordedRequests.first { it.path == "/" }
-        assertEquals(null, rootProbe.getHeader(GrimmoryContract.HEADER_USER))
-        assertEquals(null, rootProbe.getHeader(GrimmoryContract.HEADER_KEY))
+            val result = OkHttpUpstreamForwarder.verifyCredentials(
+                baseUrl = wrongUrl,
+                username = GrimmoryContract.FIXTURE_USERNAME,
+                authKey = GrimmoryContract.FIXTURE_STORED_MD5
+            )
+            assertTrue("expected Failure for $wrongPrefix, got $result", result is AuthTestResult.Failure)
+            val failure = result as AuthTestResult.Failure
+            assertEquals(null, failure.normalizedBaseUrl)
+            assertEquals(
+                listOf("$wrongPrefix${GrimmoryContract.AUTH_PATH}"),
+                dispatcher.recordedRequests.map { it.path }
+            )
+            assertTrue("failure must name 401: ${failure.message}", failure.message.contains("401"))
+            assertTrue(
+                "failure must name exact URL hit: ${failure.message}",
+                failure.message.contains("$wrongPrefix${GrimmoryContract.AUTH_PATH}")
+            )
+            assertFalse("key must never leak", failure.message.contains(GrimmoryContract.FIXTURE_STORED_MD5))
+            assertFalse(
+                "failure must not inject Grimmory brand hint: ${failure.message}",
+                failure.message.lowercase().contains("grimmory") || failure.message.contains(GrimmoryContract.ROUTE_PREFIX)
+            )
+        }
     }
 
     @Test
-    fun verifyCredentialsAutoResolvesGrimmoryServerRootSpaHtml() {
-        // User enters bare server root (https://<grimmory>): GET /users/auth
-        // returns Angular SPA HTML 200; discovery resolves to /api/koreader.
+    fun verifyCredentialsDoesNotRewriteGrimmoryServerRootSpaHtmlAndReportsExactFailure() {
+        // Bare server root against Grimmory serves Angular SPA HTML 200 on
+        // /users/auth (with <title>Grimmory</title>). The app must make
+        // strictly 1 request (zero "/" probe, zero rewrite to /api/koreader)
+        // and explicitly report HTML instead of KOSync JSON on the exact URL.
         val rootUrl = server.url("").toString()
-        val expectedResolved = server.url(GrimmoryContract.ROUTE_PREFIX).toString().trimEnd('/')
 
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = rootUrl,
             username = GrimmoryContract.FIXTURE_USERNAME,
             authKey = GrimmoryContract.FIXTURE_STORED_MD5
         )
-        assertTrue("expected Success after auto-resolving root URL, got $result", result is AuthTestResult.Success)
-        assertEquals(expectedResolved, (result as AuthTestResult.Success).resolvedBaseUrl)
+        assertTrue("expected Failure for bare root HTML, got $result", result is AuthTestResult.Failure)
+        val failure = result as AuthTestResult.Failure
+        assertEquals(null, failure.normalizedBaseUrl)
+        assertEquals(listOf(GrimmoryContract.AUTH_PATH), dispatcher.recordedRequests.map { it.path })
+        assertTrue(failure.message.contains("HTML instead of KOSync JSON"))
+        assertTrue(failure.message.contains(GrimmoryContract.AUTH_PATH))
+        val diagnosticPrefix = failure.message.substringBefore("Response:")
+        assertFalse(
+            "diagnostic prefix must not inject Grimmory brand hint: $diagnosticPrefix",
+            diagnosticPrefix.lowercase().contains("grimmory") || diagnosticPrefix.contains(GrimmoryContract.ROUTE_PREFIX)
+        )
     }
 
     @Test
     fun verifyCredentialsNormalizesPastedAuthEndpointDirectly() {
         val pastedUrl = server.url(GrimmoryContract.ROUTE_PREFIX + GrimmoryContract.AUTH_PATH).toString()
-        val expectedResolved = server.url(GrimmoryContract.ROUTE_PREFIX).toString().trimEnd('/')
+        val expectedNormalized = server.url(GrimmoryContract.ROUTE_PREFIX).toString().trimEnd('/')
 
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = pastedUrl,
@@ -310,27 +332,8 @@ class GrimmoryContractTest {
             authKey = GrimmoryContract.FIXTURE_STORED_MD5
         )
         assertTrue("expected Success after stripping /users/auth, got $result", result is AuthTestResult.Success)
-        assertEquals(expectedResolved, (result as AuthTestResult.Success).resolvedBaseUrl)
+        assertEquals(expectedNormalized, (result as AuthTestResult.Success).normalizedBaseUrl)
         // Normalized before sending -> succeeded on the very first request
         assertEquals(1, dispatcher.recordedRequests.size)
-    }
-
-    @Test
-    fun verifyCredentialsWithWrongPasswordAtApiV1ReportsResolvedEndpoint401AndSuggestsUrl() {
-        val apiV1Url = server.url("/api/v1").toString()
-        val expectedResolved = server.url(GrimmoryContract.ROUTE_PREFIX).toString().trimEnd('/')
-        val wrongKey = PartialMd5Hasher.md5Hex("wrong-password")
-
-        val result = OkHttpUpstreamForwarder.verifyCredentials(
-            baseUrl = apiV1Url,
-            username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = wrongKey
-        )
-        assertTrue("expected Failure, got $result", result is AuthTestResult.Failure)
-        val failure = result as AuthTestResult.Failure
-        assertEquals(expectedResolved, failure.suggestedBaseUrl)
-        assertTrue("failure must mention resolved /api/koreader endpoint: ${failure.message}",
-            failure.message.contains(GrimmoryContract.ROUTE_PREFIX + GrimmoryContract.AUTH_PATH))
-        assertFalse("key must never leak", failure.message.contains(wrongKey))
     }
 }

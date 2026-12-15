@@ -146,47 +146,50 @@ class UpstreamKosyncClientTest {
     }
 
     @Test
-    fun verifyCredentialsAcceptsReferenceAndGrimmoryResponsesAndDiagnoses401() {
+    fun verifyCredentialsAcceptsReferenceAndUsernameShapesAndReportsGenericDiagnostics() {
         val secretKey = "0123456789abcdef0123456789abcdef"
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"authorized":"OK"}"""))
         val refResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(refResult is AuthTestResult.Success)
-        assertEquals(1, server.requestCount) // Generic KOSync server: zero discovery overhead
+        assertNull((refResult as AuthTestResult.Success).normalizedBaseUrl)
+        assertEquals(1, server.requestCount)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"username":"alice"}"""))
-        val grimmoryResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue(grimmoryResult is AuthTestResult.Success)
+        val usernameResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        assertTrue(usernameResult is AuthTestResult.Success)
+        assertEquals(2, server.requestCount)
 
-        // Direct 401 + non-matching root HTML (404) -> reports 401 diagnostics without leaking key
+        // Direct 401 -> strictly 1 request, explicit generic diagnostic, zero key leakage, zero brand names
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"Unauthorized"}"""))
-        server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         val badResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(badResult is AuthTestResult.Failure)
         val msg = (badResult as AuthTestResult.Failure).message
+        assertEquals(3, server.requestCount)
         assertTrue(msg.contains("401"))
         assertTrue(msg.contains("alice"))
         assertTrue(msg.contains("/users/auth"))
         assertTrue(msg.contains("Unauthorized"))
         assertFalse("key must never appear in error message", msg.contains(secretKey))
+        assertNoBrandHints(msg)
 
         server.enqueue(MockResponse().setResponseCode(401).setBody(""))
-        server.enqueue(MockResponse().setResponseCode(404).setBody(""))
         val emptyBodyResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue((emptyBodyResult as AuthTestResult.Failure).message.contains("(empty)"))
+        assertEquals(4, server.requestCount)
+        val emptyMsg = (emptyBodyResult as AuthTestResult.Failure).message
+        assertTrue(emptyMsg.contains("(empty)"))
+        assertNoBrandHints(emptyMsg)
 
-        server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         val notFoundResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue((notFoundResult as AuthTestResult.Failure).message.contains(GeneratedKosyncContract.ROUTE_PREFIX))
+        assertEquals(5, server.requestCount)
+        val notFoundMsg = (notFoundResult as AuthTestResult.Failure).message
+        assertTrue(notFoundMsg.contains("404"))
+        assertTrue(notFoundMsg.contains("/users/auth"))
+        assertTrue(notFoundMsg.contains("Not Found"))
+        assertNoBrandHints(notFoundMsg)
 
-        // Unknown web server returning HTML 200 on /users/auth gives an explicit HTML diagnostic
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/html")
-                .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
-        )
+        // HTML 200 on /users/auth -> strictly 1 request, explicit generic HTML diagnostic
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -194,12 +197,73 @@ class UpstreamKosyncClientTest {
                 .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
         )
         val htmlResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        assertEquals(6, server.requestCount)
         assertTrue(htmlResult is AuthTestResult.Failure)
-        assertTrue((htmlResult as AuthTestResult.Failure).message.contains("HTML instead of KOSync JSON"))
+        val htmlMsg = (htmlResult as AuthTestResult.Failure).message
+        assertTrue(htmlMsg.contains("HTML instead of KOSync JSON"))
+        assertTrue(htmlMsg.contains("/users/auth"))
+        assertNoBrandHints(htmlMsg)
     }
 
     @Test
-    fun verifyCredentialsDiscoversBookOrbitEndpointAndNeverSendsCredsOnDiscoveryProbe() {
+    fun verifyCredentialsIsStrictlyGenericForUnknownServersWithZeroDiscoveryProbes() {
+        val secretKey = "0123456789abcdef0123456789abcdef"
+        val recorded = java.util.concurrent.CopyOnWriteArrayList<okhttp3.mockwebserver.RecordedRequest>()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                recorded.add(request)
+                return when (request.path) {
+                    "/" -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/html")
+                        .setBody("<!doctype html><html><head><title>CustomEbookVault</title></head></html>")
+                    "/api/kosync/users/auth" -> MockResponse()
+                        .setResponseCode(401)
+                        .setBody("""{"error":"Unauthorized","path":"/api/kosync/users/auth"}""")
+                    "/my-sync/users/auth" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"authorized":"OK"}""")
+                    else -> MockResponse().setResponseCode(404).setBody("Unknown route ${request.path}")
+                }
+            }
+        }
+
+        // 1. Bare root hits only GET /users/auth (no root "/" discovery probe, no URL rewrite)
+        val rootRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        assertTrue(rootRes is AuthTestResult.Failure)
+        assertNull((rootRes as AuthTestResult.Failure).normalizedBaseUrl)
+        assertEquals(listOf("/users/auth"), recorded.map { it.path })
+        assertTrue(rootRes.message.contains("404"))
+        assertTrue(rootRes.message.contains("/users/auth"))
+        assertNoBrandHints(rootRes.message)
+
+        // 2. Arbitrary wrong path /api/kosync hits only GET /api/kosync/users/auth
+        recorded.clear()
+        val wrongPathRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/api/kosync").toString(), "alice", secretKey)
+        assertTrue(wrongPathRes is AuthTestResult.Failure)
+        assertNull((wrongPathRes as AuthTestResult.Failure).normalizedBaseUrl)
+        assertEquals(listOf("/api/kosync/users/auth"), recorded.map { it.path })
+        assertTrue(wrongPathRes.message.contains("401"))
+        assertTrue(wrongPathRes.message.contains("/api/kosync/users/auth"))
+        assertNoBrandHints(wrongPathRes.message)
+
+        // 3. Correct custom path /my-sync succeeds in 1 request with no rewrite
+        recorded.clear()
+        val okRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync").toString(), "alice", secretKey)
+        assertTrue(okRes is AuthTestResult.Success)
+        assertNull((okRes as AuthTestResult.Success).normalizedBaseUrl)
+        assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
+
+        // 4. Pasted protocol endpoint /my-sync/users/auth strips only /users/auth in 1 request
+        recorded.clear()
+        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync/users/auth").toString(), "alice", secretKey)
+        assertTrue(pastedRes is AuthTestResult.Success)
+        assertEquals(server.url("/my-sync").toString().trimEnd('/'), (pastedRes as AuthTestResult.Success).normalizedBaseUrl)
+        assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
+    }
+
+    @Test
+    fun verifyCredentialsNeverProbesOrRewritesBrandedHtmlServers() {
         val secretKey = "0123456789abcdef0123456789abcdef"
         val recorded = java.util.concurrent.CopyOnWriteArrayList<okhttp3.mockwebserver.RecordedRequest>()
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
@@ -219,12 +283,19 @@ class UpstreamKosyncClientTest {
         }
 
         val result = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue("expected Success, got $result", result is AuthTestResult.Success)
-        val resolved = (result as AuthTestResult.Success).resolvedBaseUrl
-        assertTrue("expected BookOrbit prefix, got $resolved", resolved?.endsWith("/api/v1/koreader") == true)
+        assertTrue("expected Failure with zero brand rewriting, got $result", result is AuthTestResult.Failure)
+        val failure = result as AuthTestResult.Failure
+        assertNull("must not rewrite base URL", failure.normalizedBaseUrl)
+        assertEquals(listOf("/users/auth"), recorded.map { it.path })
+        assertTrue(failure.message.contains("HTML instead of KOSync JSON"))
+        assertTrue(failure.message.contains("/users/auth"))
+        assertNoBrandHints(failure.message.substringBefore("Response:"))
+    }
 
-        val rootProbe = recorded.first { it.path == "/" }
-        assertNull("discovery probe MUST NOT send x-auth-user", rootProbe.getHeader(GeneratedKosyncContract.HEADER_USER))
-        assertNull("discovery probe MUST NOT send x-auth-key", rootProbe.getHeader(GeneratedKosyncContract.HEADER_KEY))
+    private fun assertNoBrandHints(message: String) {
+        val lower = message.lowercase()
+        assertFalse("diagnostic must not coach Grimmory brand: $message", lower.contains("grimmory"))
+        assertFalse("diagnostic must not coach BookOrbit brand: $message", lower.contains("bookorbit"))
+        assertFalse("diagnostic must not coach /api/koreader: $message", lower.contains("/api/koreader"))
     }
 }
