@@ -1,8 +1,8 @@
 package com.booxkosync.bridge.proxy
 
-import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.data.SyncStatusRecorder
+import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.UpstreamForwarder
 import com.booxkosync.bridge.kosync.UpstreamOutcome
@@ -17,11 +17,29 @@ import com.booxkosync.bridge.queue.UpstreamQueueFlusher
 /**
  * Core KOSync proxy request handler.
  *
- * On each reader progress sync:
- * 1. Writes reading percentage/status into the stock Boox Onyx library database immediately.
- * 2. Forwards the KOSync request (with x-auth-user / x-auth-key unchanged) to upstream.
- * 3. If upstream is unreachable (network error / 429 / 5xx), stores the update durably in
- *    the store-and-forward queue and schedules WorkManager backoff retry so progress is never dropped.
+ * Implements a closed 5-endpoint KOSync surface (no generic passthrough):
+ * - `GET /users/auth` — answered locally with success for ANY credentials.
+ * - `POST /users/create` — answered locally with 201 for ANY credentials.
+ * - `GET /healthcheck` — answered locally with `{"state":"OK"}`.
+ * - `PUT /syncs/progress` — writes Onyx library DB + forwards upstream using
+ *   canonical generated path & bridge-configured credentials; queues on
+ *   offline / 429 / 5xx / 401 / 403.
+ * - `GET /syncs/progress/{bookHash}` — forwards upstream using canonical
+ *   generated path & bridge-configured credentials + updates Onyx; falls back
+ *   to queued copy or local 502 on offline / 401 / 403 / unconfigured.
+ * - Everything else (including `DELETE /users/me`, `PUT /users/password`,
+ *   discovery probes, or path traversal) is refused locally with 404 and
+ *   never reaches the upstream server.
+ *
+ * SECURITY MODEL — read before "fixing" the accept-any behaviour:
+ * The listener binds 127.0.0.1 only (see LoopbackProxyServer) on a
+ * single-user device. Local KOSync clients (Kobalt, KOReader) may present
+ * ANY username/password: the proxy never validates presented credentials,
+ * never forwards them upstream (the typed [UpstreamRequest] and
+ * [UpstreamForwarder] interface make passing presented credentials a compile
+ * error), and never leaks configured upstream credentials back to local
+ * callers. Do not widen the bind address — loopback-only is what makes
+ * accept-any safe.
  */
 class KosyncProxyEngine(
     private val configProvider: BridgeConfigProvider,
@@ -37,17 +55,71 @@ class KosyncProxyEngine(
     fun handle(request: LocalHttpRequest): LocalHttpResponse {
         val method = request.method.uppercase()
         val target = request.target
+        val cleanPath = KosyncProtocol.cleanRoutePath(target)
 
         return when {
+            // Local auth endpoints are answered HERE, never proxied: any
+            // presented credentials succeed (see the security model above).
+            // In v0.1.0 these fell through to passthrough and the local
+            // client's random credentials were forwarded upstream. See POSTMORTEM.md.
+            method == "GET" && KosyncProtocol.isUsersAuthRoute(cleanPath) ->
+                handleLocalAuth(request)
+
+            method == "POST" && KosyncProtocol.isUsersCreateRoute(cleanPath) ->
+                handleLocalCreate(request)
+
+            // Healthcheck is a local liveness probe: answered locally, always,
+            // regardless of upstream configuration.
+            method == "GET" && KosyncProtocol.isHealthcheckRoute(cleanPath) ->
+                LocalHttpResponse.json(200, KosyncProtocol.localHealthcheckBody())
+
             method == "PUT" && KosyncProtocol.isPutProgressPath(target) ->
                 handlePutProgress(request)
 
-            method == "GET" && KosyncProtocol.extractDocumentFromGetProgressPath(target) != null ->
-                handleGetProgress(request, KosyncProtocol.extractDocumentFromGetProgressPath(target)!!)
+            method == "GET" && KosyncProtocol.extractRawDocumentFromGetProgressPath(target) != null ->
+                handleGetProgress(request, KosyncProtocol.extractRawDocumentFromGetProgressPath(target)!!)
 
+            // Closed route surface: no generic passthrough exists. Unrecognized
+            // methods/paths (including account-mutating routes like DELETE /users/me,
+            // PUT /users/password, discovery probes, or traversal paths) are
+            // refused locally and can never wield the bridge's upstream credentials.
             else ->
-                handlePassthrough(request)
+                LocalHttpResponse.json(404, """{"message":"Not a KOSync endpoint"}""")
         }
+    }
+
+    /**
+     * GET /users/auth — answered locally with success for ANY presented
+     * credentials. Nothing is validated, nothing is sent upstream, and
+     * configured upstream credentials are never accessed or echoed.
+     */
+    private fun handleLocalAuth(request: LocalHttpRequest): LocalHttpResponse {
+        val presentedUser = request.header(KosyncProtocol.HEADER_AUTH_USER)
+        return LocalHttpResponse.json(
+            statusCode = 200,
+            jsonBody = KosyncProtocol.localAuthSuccessBody(presentedUser)
+        )
+    }
+
+    /**
+     * POST /users/create — answered locally with 201 for the same accept-any
+     * reason. Nothing is created, nothing is sent upstream (Grimmory has
+     * registration disabled), and configured credentials are never accessed.
+     */
+    private fun handleLocalCreate(request: LocalHttpRequest): LocalHttpResponse {
+        val bodyUser = try {
+            org.json.JSONObject(request.body.toString(Charsets.UTF_8))
+                .optString(GeneratedKosyncContract.AUTH_USER_FIELD, "")
+        } catch (_: Exception) {
+            ""
+        }
+        val username = bodyUser.ifBlank {
+            request.header(KosyncProtocol.HEADER_AUTH_USER)
+        }
+        return LocalHttpResponse.json(
+            statusCode = GeneratedKosyncContract.CREATE_SUCCESS_STATUS,
+            jsonBody = KosyncProtocol.localCreateSuccessBody(username)
+        )
     }
 
     private fun handlePutProgress(request: LocalHttpRequest): LocalHttpResponse {
@@ -63,7 +135,8 @@ class KosyncProxyEngine(
         }
 
         val config = configProvider.getConfig()
-        val outboundHeaders = buildForwardHeaders(request, config)
+        val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
+        val contentType = request.header("Content-Type")
         val docId = payload?.document ?: "unknown"
         val pctLabel = KosyncProtocol.formatPercentLabel(payload?.percentage)
         val bookLabel = formatBookLabel(onyxResult, docId)
@@ -74,8 +147,9 @@ class KosyncProxyEngine(
             val err = "Upstream URL not configured — queued locally"
             return enqueueAndAck(
                 docId = docId,
-                request = request,
-                outboundHeaders = outboundHeaders,
+                requestBody = bodyText,
+                acceptHeader = accept,
+                contentType = contentType,
                 percentage = payload?.percentage,
                 nowMs = nowMs,
                 summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
@@ -83,13 +157,15 @@ class KosyncProxyEngine(
             )
         }
 
-        // 3. Forward directly to upstream on this reader-triggered wake.
+        // 3. Forward directly to upstream on this reader-triggered wake, using
+        //    ONLY the canonical generated PUT path. Upstream credentials are
+        //    applied exclusively inside the transport from BridgeConfigProvider.
         val outcome = forwarder.forward(
-            baseUrl = config.upstreamUrl,
-            request = UpstreamRequest(
+            UpstreamRequest(
                 method = "PUT",
-                pathAndQuery = request.target,
-                headers = outboundHeaders,
+                pathAndQuery = GeneratedKosyncContract.PROGRESS_PUT_PATH,
+                accept = accept,
+                contentType = contentType,
                 body = request.body
             )
         )
@@ -98,10 +174,9 @@ class KosyncProxyEngine(
             is UpstreamOutcome.HttpResponse -> {
                 when {
                     outcome.statusCode in 200..299 -> {
-                        val authUser = outboundHeaders[KosyncProtocol.HEADER_AUTH_USER]
                         // Drop any stale queued entry for this same document before draining others
                         if (payload != null) {
-                            queueStore.removeByDocument(payload.document, authUser)
+                            queueStore.removeByDocument(payload.document)
                         }
                         // Piggyback drain of any previously queued offline updates on this same wake
                         var piggybackError: String? = null
@@ -138,8 +213,31 @@ class KosyncProxyEngine(
                         val err = "Upstream HTTP ${outcome.statusCode} — queued for backoff retry"
                         enqueueAndAck(
                             docId = docId,
-                            request = request,
-                            outboundHeaders = outboundHeaders,
+                            requestBody = bodyText,
+                            acceptHeader = accept,
+                            contentType = contentType,
+                            percentage = payload?.percentage,
+                            nowMs = nowMs,
+                            summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
+                            error = err
+                        )
+                    }
+
+                    outcome.statusCode == 401 || outcome.statusCode == 403 -> {
+                        // The upstream rejected the BRIDGE's configured
+                        // credentials — the local reader did nothing wrong
+                        // and must never see this as its own auth failure.
+                        // Queue the progress (never drop it), ack locally,
+                        // and surface the real problem in the sync status
+                        // where the owner will see it. See POSTMORTEM.md.
+                        val err = "Upstream HTTP ${outcome.statusCode} with the bridge's configured " +
+                            "credentials — progress queued locally; check the upstream " +
+                            "username / KOReader-sync password in Bridge settings"
+                        enqueueAndAck(
+                            docId = docId,
+                            requestBody = bodyText,
+                            acceptHeader = accept,
+                            contentType = contentType,
                             percentage = payload?.percentage,
                             nowMs = nowMs,
                             summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
@@ -148,8 +246,9 @@ class KosyncProxyEngine(
                     }
 
                     else -> {
-                        // Non-transient client/auth error (e.g. 401/403/404/412): propagate verbatim
-                        val err = "Upstream HTTP ${outcome.statusCode} on PUT /syncs/progress ($onyxNote)"
+                        // Other non-transient errors (e.g. 404/412): propagate verbatim
+                        val err = "Upstream HTTP ${outcome.statusCode} on PUT " +
+                            "${GeneratedKosyncContract.PROGRESS_PUT_PATH} ($onyxNote)"
                         statusRecorder.recordError(err, queueStore.count())
                         LocalHttpResponse.fromUpstream(outcome)
                     }
@@ -160,8 +259,9 @@ class KosyncProxyEngine(
                 val err = "Upstream unreachable (${outcome.message}) — queued for retry"
                 enqueueAndAck(
                     docId = docId,
-                    request = request,
-                    outboundHeaders = outboundHeaders,
+                    requestBody = bodyText,
+                    acceptHeader = accept,
+                    contentType = contentType,
                     percentage = payload?.percentage,
                     nowMs = nowMs,
                     summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
@@ -171,14 +271,14 @@ class KosyncProxyEngine(
         }
     }
 
-    private fun handleGetProgress(request: LocalHttpRequest, documentHash: String): LocalHttpResponse {
+    private fun handleGetProgress(request: LocalHttpRequest, rawDocumentHash: String): LocalHttpResponse {
         val nowMs = clockMs()
+        val documentHash = rawDocumentHash.lowercase()
         val config = configProvider.getConfig()
-        val outboundHeaders = buildForwardHeaders(request, config)
-        val authUser = outboundHeaders[KosyncProtocol.HEADER_AUTH_USER]
+        val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
 
         if (!config.hasUpstreamUrl) {
-            val queued = queueStore.findLatestForDocument(documentHash, authUser)
+            val queued = queueStore.findLatestForDocument(documentHash)
             if (queued != null) {
                 return LocalHttpResponse.json(
                     statusCode = 200,
@@ -192,11 +292,10 @@ class KosyncProxyEngine(
         }
 
         val outcome = forwarder.forward(
-            baseUrl = config.upstreamUrl,
-            request = UpstreamRequest(
+            UpstreamRequest(
                 method = "GET",
-                pathAndQuery = request.target,
-                headers = outboundHeaders,
+                pathAndQuery = KosyncProtocol.buildGetProgressPath(rawDocumentHash),
+                accept = accept,
                 body = null
             )
         )
@@ -219,16 +318,37 @@ class KosyncProxyEngine(
                     }
                 } else if (outcome.statusCode == 401 || outcome.statusCode == 403 || outcome.statusCode == 412) {
                     statusRecorder.recordError(
-                        "Upstream HTTP ${outcome.statusCode} on GET /syncs/progress",
+                        "Upstream HTTP ${outcome.statusCode} on GET " +
+                            "${GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE} with configured credentials",
                         queueStore.count()
                     )
+                    // Same rule as PUT: a rejection of the bridge's configured
+                    // credentials is the bridge's problem, not the reader's.
+                    // If we hold a queued copy of this book's progress, serve
+                    // it; otherwise answer with a local 502 (which Kobalt and
+                    // KOReader treat as a server/network error, never as a
+                    // local reader auth failure).
+                    if (outcome.statusCode == 401 || outcome.statusCode == 403) {
+                        val queued = queueStore.findLatestForDocument(documentHash)
+                        if (queued != null) {
+                            return LocalHttpResponse.json(
+                                statusCode = 200,
+                                jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAtMs),
+                                extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+                            )
+                        }
+                        return LocalHttpResponse.json(
+                            502,
+                            """{"message":"Upstream rejected the bridge's configured credentials — see Bridge sync status"}"""
+                        )
+                    }
                 }
                 LocalHttpResponse.fromUpstream(outcome)
             }
 
             is UpstreamOutcome.NetworkError -> {
                 // Offline fallback: return latest locally queued update for this book if present
-                val queued = queueStore.findLatestForDocument(documentHash, authUser)
+                val queued = queueStore.findLatestForDocument(documentHash)
                 if (queued != null) {
                     return LocalHttpResponse.json(
                         statusCode = 200,
@@ -245,54 +365,11 @@ class KosyncProxyEngine(
         }
     }
 
-    private fun handlePassthrough(request: LocalHttpRequest): LocalHttpResponse {
-        val config = configProvider.getConfig()
-        val cleanPath = KosyncProtocol.cleanRoutePath(request.target)
-
-        if (!config.hasUpstreamUrl) {
-            if (request.method.equals("GET", ignoreCase = true) && cleanPath == "/healthcheck") {
-                return LocalHttpResponse.json(200, """{"state":"OK"}""")
-            }
-            statusRecorder.recordError("Upstream KOSync URL not configured", queueStore.count())
-            return LocalHttpResponse.json(502, """{"message":"Upstream KOSync URL not configured"}""")
-        }
-
-        val outboundHeaders = buildForwardHeaders(request, config)
-        val outcome = forwarder.forward(
-            baseUrl = config.upstreamUrl,
-            request = UpstreamRequest(
-                method = request.method,
-                pathAndQuery = request.target,
-                headers = outboundHeaders,
-                body = request.body.takeIf { it.isNotEmpty() }
-            )
-        )
-
-        return when (outcome) {
-            is UpstreamOutcome.HttpResponse -> {
-                if (outcome.statusCode == 401 || outcome.statusCode == 403 || outcome.statusCode == 412) {
-                    statusRecorder.recordError(
-                        "Upstream HTTP ${outcome.statusCode} on ${request.method} $cleanPath",
-                        queueStore.count()
-                    )
-                }
-                LocalHttpResponse.fromUpstream(outcome)
-            }
-
-            is UpstreamOutcome.NetworkError -> {
-                statusRecorder.recordError(
-                    "Upstream unreachable on ${request.method} $cleanPath: ${outcome.message}",
-                    queueStore.count()
-                )
-                LocalHttpResponse.json(502, """{"message":"Upstream KOSync server unreachable"}""")
-            }
-        }
-    }
-
     private fun enqueueAndAck(
         docId: String,
-        request: LocalHttpRequest,
-        outboundHeaders: Map<String, String>,
+        requestBody: String,
+        acceptHeader: String,
+        contentType: String?,
         percentage: Double?,
         nowMs: Long,
         summary: String,
@@ -300,12 +377,9 @@ class KosyncProxyEngine(
     ): LocalHttpResponse {
         val queuedCount = queueStore.enqueueOrReplace(
             document = docId,
-            requestPath = request.target,
-            requestBody = request.body.toString(Charsets.UTF_8),
-            authUser = outboundHeaders[KosyncProtocol.HEADER_AUTH_USER],
-            authKey = outboundHeaders[KosyncProtocol.HEADER_AUTH_KEY],
-            acceptHeader = outboundHeaders[KosyncProtocol.HEADER_ACCEPT],
-            contentType = outboundHeaders["Content-Type"],
+            requestBody = requestBody,
+            acceptHeader = acceptHeader,
+            contentType = contentType,
             percentage = percentage,
             createdAtMs = nowMs,
             initialError = error
@@ -319,47 +393,6 @@ class KosyncProxyEngine(
             jsonBody = KosyncProtocol.formatQueuedPutAck(docId, nowMs / 1000L),
             extraHeaders = listOf("X-Boox-KOSync-Queued" to "true")
         )
-    }
-
-    /**
-     * Preserves incoming x-auth-user / x-auth-key headers unchanged per KOSync proxy contract.
-     * Falls back to configured credentials only when the reader omitted auth headers.
-     */
-    private fun buildForwardHeaders(
-        request: LocalHttpRequest,
-        config: BridgeConfig
-    ): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
-        var hasUser = false
-        var hasKey = false
-
-        for ((name, value) in request.headers) {
-            when {
-                name.equals(KosyncProtocol.HEADER_AUTH_USER, ignoreCase = true) -> {
-                    out[KosyncProtocol.HEADER_AUTH_USER] = value
-                    hasUser = value.isNotBlank()
-                }
-                name.equals(KosyncProtocol.HEADER_AUTH_KEY, ignoreCase = true) -> {
-                    out[KosyncProtocol.HEADER_AUTH_KEY] = value
-                    hasKey = value.isNotBlank()
-                }
-                name.equals(KosyncProtocol.HEADER_ACCEPT, ignoreCase = true) -> {
-                    out[KosyncProtocol.HEADER_ACCEPT] = value
-                }
-                name.equals("Content-Type", ignoreCase = true) -> {
-                    out["Content-Type"] = value
-                }
-                else -> out[name] = value
-            }
-        }
-
-        if (!hasUser && config.username.isNotBlank()) {
-            out[KosyncProtocol.HEADER_AUTH_USER] = config.username
-        }
-        if (!hasKey && config.authKey.isNotBlank()) {
-            out[KosyncProtocol.HEADER_AUTH_KEY] = config.authKey
-        }
-        return out
     }
 
     private fun formatBookLabel(onyxResult: OnyxWriteResult, docId: String): String {

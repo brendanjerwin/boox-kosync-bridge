@@ -34,7 +34,7 @@ class UpstreamFlushWorker(
     override fun doWork(): Result {
         val configStore = ConfigStore(applicationContext)
         val queueStore = SqlitePendingUpdateStore(applicationContext)
-        val forwarder = OkHttpUpstreamForwarder()
+        val forwarder = OkHttpUpstreamForwarder(configStore)
         val flusher = UpstreamQueueFlusher(
             configProvider = configStore,
             statusRecorder = configStore,

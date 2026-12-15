@@ -4,6 +4,7 @@ import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.data.SyncStatusRecorder
 import com.booxkosync.bridge.data.SyncStatusSnapshot
+import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -20,10 +21,7 @@ class InMemoryUpdateQueueStore : UpdateQueueStore {
     @Synchronized
     override fun enqueueOrReplace(
         document: String,
-        requestPath: String,
         requestBody: String,
-        authUser: String?,
-        authKey: String?,
         acceptHeader: String?,
         contentType: String?,
         percentage: Double?,
@@ -32,16 +30,13 @@ class InMemoryUpdateQueueStore : UpdateQueueStore {
     ): Int {
         val doc = document.lowercase()
         if (doc.isNotBlank()) {
-            items.removeAll { it.document == doc && it.authUser == authUser }
+            items.removeAll { it.document == doc }
         }
         items.add(
             QueuedUpdate(
                 id = nextId++,
                 document = doc,
-                requestPath = requestPath,
                 requestBody = requestBody,
-                authUser = authUser,
-                authKey = authKey,
                 acceptHeader = acceptHeader,
                 contentType = contentType,
                 percentage = percentage,
@@ -57,9 +52,9 @@ class InMemoryUpdateQueueStore : UpdateQueueStore {
     override fun listPending(): List<QueuedUpdate> = items.sortedWith(compareBy({ it.createdAtMs }, { it.id }))
 
     @Synchronized
-    override fun findLatestForDocument(document: String, authUser: String?): QueuedUpdate? {
+    override fun findLatestForDocument(document: String): QueuedUpdate? {
         val doc = document.lowercase()
-        return items.filter { it.document == doc && (authUser == null || it.authUser == null || it.authUser == authUser) }
+        return items.filter { it.document == doc }
             .maxWithOrNull(compareBy({ it.createdAtMs }, { it.id }))
     }
 
@@ -70,9 +65,9 @@ class InMemoryUpdateQueueStore : UpdateQueueStore {
     }
 
     @Synchronized
-    override fun removeByDocument(document: String, authUser: String?): Int {
+    override fun removeByDocument(document: String): Int {
         val doc = document.lowercase()
-        items.removeAll { it.document == doc && (authUser == null || it.authUser == null || it.authUser == authUser) }
+        items.removeAll { it.document == doc }
         return items.size
     }
 
@@ -146,11 +141,8 @@ class UpstreamQueueFlusherTest {
         val queue = InMemoryUpdateQueueStore()
         queue.enqueueOrReplace(
             document = "doc1",
-            requestPath = "/syncs/progress",
             requestBody = """{"document":"doc1","percentage":0.2}""",
-            authUser = "alice",
-            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            acceptHeader = "application/vnd.koreader.v1+json",
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = 0.2,
             createdAtMs = 1000L,
@@ -159,11 +151,8 @@ class UpstreamQueueFlusherTest {
         // Newer update for doc1 replaces older one
         val countAfterCoalesce = queue.enqueueOrReplace(
             document = "doc1",
-            requestPath = "/syncs/progress",
             requestBody = """{"document":"doc1","percentage":0.5}""",
-            authUser = "alice",
-            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            acceptHeader = "application/vnd.koreader.v1+json",
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = 0.5,
             createdAtMs = 2000L,
@@ -174,11 +163,8 @@ class UpstreamQueueFlusherTest {
         // Different book stays queued alongside doc1
         val countWithTwo = queue.enqueueOrReplace(
             document = "doc2",
-            requestPath = "/syncs/progress",
             requestBody = """{"document":"doc2","percentage":0.8}""",
-            authUser = "alice",
-            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            acceptHeader = "application/vnd.koreader.v1+json",
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = 0.8,
             createdAtMs = 3000L,
@@ -205,7 +191,7 @@ class UpstreamQueueFlusherTest {
             configProvider = configProvider,
             statusRecorder = status,
             queueStore = queue,
-            forwarder = OkHttpUpstreamForwarder(),
+            forwarder = OkHttpUpstreamForwarder(configProvider),
             clockMs = { 5000L }
         )
 
@@ -217,9 +203,10 @@ class UpstreamQueueFlusherTest {
         assertEquals("", status.getStatus().lastError)
 
         val req1 = server.takeRequest()
+        assertEquals(GeneratedKosyncContract.PROGRESS_PUT_PATH, req1.path)
         assertEquals("""{"document":"doc1","percentage":0.5}""", req1.body.readUtf8())
-        assertEquals("alice", req1.getHeader("x-auth-user"))
-        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", req1.getHeader("x-auth-key"))
+        assertEquals("alice", req1.getHeader(GeneratedKosyncContract.HEADER_USER))
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", req1.getHeader(GeneratedKosyncContract.HEADER_KEY))
 
         val req2 = server.takeRequest()
         assertEquals("""{"document":"doc2","percentage":0.8}""", req2.body.readUtf8())
@@ -230,10 +217,7 @@ class UpstreamQueueFlusherTest {
         val queue = InMemoryUpdateQueueStore()
         queue.enqueueOrReplace(
             document = "doc1",
-            requestPath = "/syncs/progress",
             requestBody = """{"document":"doc1","percentage":0.4}""",
-            authUser = "alice",
-            authKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             acceptHeader = null,
             contentType = null,
             percentage = 0.4,
@@ -255,7 +239,7 @@ class UpstreamQueueFlusherTest {
             )
         }
 
-        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder())
+        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder(configProvider))
         val result = flusher.flushAll()
         assertTrue(result is FlushOutcome.RetryableFailure)
         assertEquals(1, queue.count())
@@ -264,14 +248,11 @@ class UpstreamQueueFlusherTest {
     }
 
     @Test
-    fun neverDropsProgressOn401AuthFailure() {
+    fun neverDropsProgressOn401AndDeliversAfterConfigCredentialsAreFixed() {
         val queue = InMemoryUpdateQueueStore()
         queue.enqueueOrReplace(
             document = "doc1",
-            requestPath = "/syncs/progress",
             requestBody = """{"document":"doc1","percentage":0.4}""",
-            authUser = "alice",
-            authKey = "badkey",
             acceptHeader = null,
             contentType = null,
             percentage = 0.4,
@@ -279,23 +260,39 @@ class UpstreamQueueFlusherTest {
             initialError = "offline"
         )
 
-        server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
-
+        var configuredUser = "alice-typo"
+        var configuredKey = "badkey"
         val status = InMemorySyncStatusRecorder()
         val configProvider = object : BridgeConfigProvider {
             override fun getConfig() = BridgeConfig(
                 upstreamUrl = server.url("").toString(),
-                username = "alice",
-                authKey = "badkey",
+                username = configuredUser,
+                authKey = configuredKey,
                 listenPort = 8080,
                 proxyEnabled = true,
                 booxWhitelistConfirmed = true
             )
         }
+        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder(configProvider))
 
-        val flusher = UpstreamQueueFlusher(configProvider, status, queue, OkHttpUpstreamForwarder())
-        val result = flusher.flushAll()
-        assertTrue(result is FlushOutcome.NonRetryableFailure)
+        // First flush fails with 401 -> item stays queued
+        server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
+        val first = flusher.flushAll()
+        assertTrue(first is FlushOutcome.NonRetryableFailure)
         assertEquals(1, queue.count())
+        val firstSent = server.takeRequest()
+        assertEquals("alice-typo", firstSent.getHeader(GeneratedKosyncContract.HEADER_USER))
+        assertEquals("badkey", firstSent.getHeader(GeneratedKosyncContract.HEADER_KEY))
+
+        // Owner fixes credentials in Bridge settings -> next flush uses the new config
+        configuredUser = "alice"
+        configuredKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"doc1","timestamp":10}"""))
+        val second = flusher.flushAll()
+        assertTrue(second is FlushOutcome.AllFlushed)
+        assertEquals(0, queue.count())
+        val secondSent = server.takeRequest()
+        assertEquals("alice", secondSent.getHeader(GeneratedKosyncContract.HEADER_USER))
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", secondSent.getHeader(GeneratedKosyncContract.HEADER_KEY))
     }
 }

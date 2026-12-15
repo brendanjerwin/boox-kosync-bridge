@@ -30,6 +30,7 @@ import com.booxkosync.bridge.R
 import com.booxkosync.bridge.data.ConfigStore
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.AuthTestResult
+import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.OnyxBookSyncWriter
 import com.booxkosync.bridge.onyx.OnyxMetadataStore
@@ -314,15 +315,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (username.isBlank() || authKey.isBlank()) {
-            showConfigFeedback("Enter username and KOReader-sync password to test /users/auth.")
+            showConfigFeedback("Enter username and KOReader-sync password to test ${GeneratedKosyncContract.AUTH_PATH}.")
             return
         }
 
         btnTestUpstream.isEnabled = false
-        showConfigFeedback("Testing GET /users/auth against $url…")
+        showConfigFeedback("Testing GET ${GeneratedKosyncContract.AUTH_PATH} against $url…")
 
         ioExecutor.execute {
-            val result = OkHttpUpstreamForwarder().verifyCredentials(url, username, authKey)
+            val result = OkHttpUpstreamForwarder.verifyCredentials(url, username, authKey)
             runOnUiThread {
                 btnTestUpstream.isEnabled = true
                 when (result) {

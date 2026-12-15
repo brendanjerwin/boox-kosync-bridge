@@ -14,8 +14,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Loopback-only HTTP listener built directly on blocking `ServerSocket.accept()`.
  *
- * Battery design invariants:
- * - Bound strictly to `127.0.0.1` (never `0.0.0.0`, never touches Wi-Fi/cellular while idle).
+ * Security & battery design invariants:
+ * - Bound strictly to `127.0.0.1` (hardcoded — never `0.0.0.0`, no bind-address
+ *   parameter). Do NOT widen the bind address: loopback-only on a single-user
+ *   device is the security basis that makes [KosyncProxyEngine]'s accept-any
+ *   local credential policy safe (and also ensures idle loopback never touches
+ *   Wi-Fi/cellular).
  * - `soTimeout = 0` (infinite kernel sleep in `accept()` — zero polling loops, zero keep-alives).
  * - Worker threads auto-terminate after 15s of inactivity (`allowCoreThreadTimeOut = true`),
  *   leaving only the single sleeping `accept()` thread resident while idle.
@@ -39,6 +43,9 @@ class LoopbackProxyServer(
 
     val actualPort: Int
         get() = serverSocket?.localPort ?: -1
+
+    val boundHostAddress: String?
+        get() = serverSocket?.inetAddress?.hostAddress
 
     val isRunning: Boolean
         get() = running.get() && serverSocket?.isClosed == false

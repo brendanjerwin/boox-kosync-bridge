@@ -2,6 +2,7 @@ package com.booxkosync.bridge.queue
 
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.data.SyncStatusRecorder
+import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.UpstreamForwarder
 import com.booxkosync.bridge.kosync.UpstreamOutcome
@@ -25,6 +26,10 @@ sealed class FlushOutcome {
 /**
  * Drains persisted store-and-forward KOSync updates to the configured upstream server.
  * Never drops queued progress on network or credential failure.
+ *
+ * Queued items hold no credentials at all, and [UpstreamForwarder.forward]
+ * authenticates exclusively from [BridgeConfigProvider], so flushed updates
+ * can only ever carry the bridge's currently configured credentials.
  */
 class UpstreamQueueFlusher(
     private val configProvider: BridgeConfigProvider,
@@ -49,27 +54,13 @@ class UpstreamQueueFlusher(
 
         var flushed = 0
         for (item in pending) {
-            val headers = buildMap {
-                val user = item.authUser?.takeIf { it.isNotBlank() } ?: config.username.takeIf { it.isNotBlank() }
-                val key = item.authKey?.takeIf { it.isNotBlank() } ?: config.authKey.takeIf { it.isNotBlank() }
-                if (user != null) put(KosyncProtocol.HEADER_AUTH_USER, user)
-                if (key != null) put(KosyncProtocol.HEADER_AUTH_KEY, key)
-                put(
-                    KosyncProtocol.HEADER_ACCEPT,
-                    item.acceptHeader?.takeIf { it.isNotBlank() } ?: KosyncProtocol.ACCEPT_V1
-                )
-                put(
-                    "Content-Type",
-                    item.contentType?.takeIf { it.isNotBlank() } ?: KosyncProtocol.CONTENT_TYPE_JSON
-                )
-            }
-
             val outcome = forwarder.forward(
-                baseUrl = config.upstreamUrl,
-                request = UpstreamRequest(
+                UpstreamRequest(
                     method = "PUT",
-                    pathAndQuery = item.requestPath,
-                    headers = headers,
+                    pathAndQuery = GeneratedKosyncContract.PROGRESS_PUT_PATH,
+                    accept = KosyncProtocol.acceptHeader(item.acceptHeader),
+                    contentType = item.contentType?.takeIf { it.isNotBlank() }
+                        ?: KosyncProtocol.CONTENT_TYPE_JSON,
                     body = item.requestBody.toByteArray(Charsets.UTF_8)
                 )
             )

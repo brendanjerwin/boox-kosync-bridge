@@ -5,13 +5,18 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
+/**
+ * A durably queued KOSync progress PUT waiting to be delivered upstream.
+ *
+ * Deliberately carries NO credential fields (`authUser`/`authKey`): queued
+ * updates belong to the single device's configured upstream account, and the
+ * transport authenticates exclusively from [BridgeConfigProvider] at flush
+ * time. See POSTMORTEM.md.
+ */
 data class QueuedUpdate(
     val id: Long,
     val document: String,
-    val requestPath: String,
     val requestBody: String,
-    val authUser: String?,
-    val authKey: String?,
     val acceptHeader: String?,
     val contentType: String?,
     val percentage: Double?,
@@ -23,10 +28,7 @@ data class QueuedUpdate(
 interface UpdateQueueStore {
     fun enqueueOrReplace(
         document: String,
-        requestPath: String,
         requestBody: String,
-        authUser: String?,
-        authKey: String?,
         acceptHeader: String?,
         contentType: String?,
         percentage: Double?,
@@ -35,17 +37,22 @@ interface UpdateQueueStore {
     ): Int
 
     fun listPending(): List<QueuedUpdate>
-    fun findLatestForDocument(document: String, authUser: String?): QueuedUpdate?
+    fun findLatestForDocument(document: String): QueuedUpdate?
     fun remove(id: Long): Int
-    fun removeByDocument(document: String, authUser: String?): Int
+    fun removeByDocument(document: String): Int
     fun recordAttemptFailure(id: Long, error: String)
     fun count(): Int
 }
 
 /**
- * Durable SQLite store-and-forward queue for KOSync progress PUT updates when upstream
- * is unreachable. Coalesces multiple offline updates for the same (document, auth_user)
- * so the latest progress for every book is preserved and never dropped.
+ * Durable SQLite store-and-forward queue for KOSync progress PUT updates when
+ * upstream is unreachable or rejects configured credentials. Coalesces multiple
+ * offline updates per document hash so the latest progress for every book is
+ * preserved and never dropped.
+ *
+ * Schema v2 removes the unused v0.1.0 `auth_user` and `auth_key` columns
+ * without dropping queued rows (preserving progress across in-place upgrades
+ * from v0.1.0 while scrubbing any stored credentials at rest).
  */
 class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -60,10 +67,7 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
             CREATE TABLE $TABLE_PENDING (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 document TEXT NOT NULL,
-                request_path TEXT NOT NULL,
                 request_body TEXT NOT NULL,
-                auth_user TEXT,
-                auth_key TEXT,
                 accept_header TEXT,
                 content_type TEXT,
                 percentage REAL,
@@ -73,21 +77,57 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
-        db.execSQL("CREATE INDEX idx_pending_doc ON $TABLE_PENDING (document, auth_user)")
+        db.execSQL("CREATE INDEX idx_pending_doc ON $TABLE_PENDING (document)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_PENDING")
-        onCreate(db)
+        if (oldVersion < 2) {
+            // Non-destructive v1 -> v2 migration: preserve the latest queued
+            // progress per document from v0.1.0 while removing auth_user and
+            // auth_key columns (and request_path) completely.
+            db.execSQL(
+                """
+                CREATE TABLE ${TABLE_PENDING}_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document TEXT NOT NULL,
+                    request_body TEXT NOT NULL,
+                    accept_header TEXT,
+                    content_type TEXT,
+                    percentage REAL,
+                    created_at_ms INTEGER NOT NULL,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO ${TABLE_PENDING}_v2 (
+                    id, document, request_body, accept_header, content_type,
+                    percentage, created_at_ms, attempt_count, last_error
+                )
+                SELECT
+                    p.id, LOWER(p.document), p.request_body, p.accept_header, p.content_type,
+                    p.percentage, p.created_at_ms, p.attempt_count, p.last_error
+                FROM $TABLE_PENDING p
+                WHERE p.id = (
+                    SELECT p2.id FROM $TABLE_PENDING p2
+                    WHERE LOWER(p2.document) = LOWER(p.document)
+                    ORDER BY p2.created_at_ms DESC, p2.id DESC
+                    LIMIT 1
+                )
+                """.trimIndent()
+            )
+            db.execSQL("DROP TABLE $TABLE_PENDING")
+            db.execSQL("ALTER TABLE ${TABLE_PENDING}_v2 RENAME TO $TABLE_PENDING")
+            db.execSQL("CREATE INDEX idx_pending_doc ON $TABLE_PENDING (document)")
+        }
     }
 
     @Synchronized
     override fun enqueueOrReplace(
         document: String,
-        requestPath: String,
         requestBody: String,
-        authUser: String?,
-        authKey: String?,
         acceptHeader: String?,
         contentType: String?,
         percentage: Double?,
@@ -99,27 +139,12 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
         db.beginTransaction()
         try {
             if (normalizedDoc.isNotBlank()) {
-                if (authUser != null) {
-                    db.delete(
-                        TABLE_PENDING,
-                        "document = ? AND auth_user = ?",
-                        arrayOf(normalizedDoc, authUser)
-                    )
-                } else {
-                    db.delete(
-                        TABLE_PENDING,
-                        "document = ? AND auth_user IS NULL",
-                        arrayOf(normalizedDoc)
-                    )
-                }
+                db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
             }
 
             val values = ContentValues().apply {
                 put("document", normalizedDoc)
-                put("request_path", requestPath)
                 put("request_body", requestBody)
-                if (authUser != null) put("auth_user", authUser) else putNull("auth_user")
-                if (authKey != null) put("auth_key", authKey) else putNull("auth_key")
                 if (acceptHeader != null) put("accept_header", acceptHeader) else putNull("accept_header")
                 if (contentType != null) put("content_type", contentType) else putNull("content_type")
                 if (percentage != null && percentage.isFinite()) put("percentage", percentage) else putNull("percentage")
@@ -155,18 +180,13 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    override fun findLatestForDocument(document: String, authUser: String?): QueuedUpdate? {
+    override fun findLatestForDocument(document: String): QueuedUpdate? {
         val normalizedDoc = document.lowercase()
-        val (selection, args) = if (authUser != null) {
-            "document = ? AND (auth_user = ? OR auth_user IS NULL)" to arrayOf(normalizedDoc, authUser)
-        } else {
-            "document = ?" to arrayOf(normalizedDoc)
-        }
         readableDatabase.query(
             TABLE_PENDING,
             COLUMNS,
-            selection,
-            args,
+            "document = ?",
+            arrayOf(normalizedDoc),
             null,
             null,
             "created_at_ms DESC, id DESC",
@@ -184,19 +204,11 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    override fun removeByDocument(document: String, authUser: String?): Int {
+    override fun removeByDocument(document: String): Int {
         val db = writableDatabase
         val normalizedDoc = document.lowercase()
         if (normalizedDoc.isNotBlank()) {
-            if (authUser != null) {
-                db.delete(
-                    TABLE_PENDING,
-                    "document = ? AND (auth_user = ? OR auth_user IS NULL)",
-                    arrayOf(normalizedDoc, authUser)
-                )
-            } else {
-                db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
-            }
+            db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
         }
         return countLocked(db)
     }
@@ -222,31 +234,25 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
         return QueuedUpdate(
             id = c.getLong(0),
             document = c.getString(1),
-            requestPath = c.getString(2),
-            requestBody = c.getString(3),
-            authUser = if (c.isNull(4)) null else c.getString(4),
-            authKey = if (c.isNull(5)) null else c.getString(5),
-            acceptHeader = if (c.isNull(6)) null else c.getString(6),
-            contentType = if (c.isNull(7)) null else c.getString(7),
-            percentage = if (c.isNull(8)) null else c.getDouble(8),
-            createdAtMs = c.getLong(9),
-            attemptCount = c.getInt(10),
-            lastError = if (c.isNull(11)) null else c.getString(11)
+            requestBody = c.getString(2),
+            acceptHeader = if (c.isNull(3)) null else c.getString(3),
+            contentType = if (c.isNull(4)) null else c.getString(4),
+            percentage = if (c.isNull(5)) null else c.getDouble(5),
+            createdAtMs = c.getLong(6),
+            attemptCount = c.getInt(7),
+            lastError = if (c.isNull(8)) null else c.getString(8)
         )
     }
 
     companion object {
         private const val DB_NAME = "pending_kosync_updates.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_PENDING = "pending_updates"
 
         private val COLUMNS = arrayOf(
             "id",
             "document",
-            "request_path",
             "request_body",
-            "auth_user",
-            "auth_key",
             "accept_header",
             "content_type",
             "percentage",

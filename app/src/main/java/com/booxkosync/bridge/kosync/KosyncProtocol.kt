@@ -1,19 +1,102 @@
 package com.booxkosync.bridge.kosync
 
-import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
  * Standard KOSync wire protocol helpers and percentage-to-Onyx mapping.
+ *
+ * All counterparty wire constants (paths, headers, Accept value, auth/create/
+ * healthcheck body shapes, progress DTO field names) alias [GeneratedKosyncContract],
+ * which is deterministically generated from pinned Grimmory, KOReader,
+ * koreader-sync-server, and Kobalt sources (`tools/generate_contract.py`).
  */
 object KosyncProtocol {
 
-    const val HEADER_AUTH_USER = "x-auth-user"
-    const val HEADER_AUTH_KEY = "x-auth-key"
+    const val HEADER_AUTH_USER = GeneratedKosyncContract.HEADER_USER
+    const val HEADER_AUTH_KEY = GeneratedKosyncContract.HEADER_KEY
     const val HEADER_ACCEPT = "Accept"
-    const val ACCEPT_V1 = "application/vnd.koreader.v1+json"
+    const val ACCEPT_V1 = GeneratedKosyncContract.ACCEPT_V1
     const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
+
+    private const val BOOK_HASH_PLACEHOLDER = "{bookHash}"
+    private val PROGRESS_GET_PREFIX: String =
+        GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE.substringBefore(BOOK_HASH_PLACEHOLDER)
+    private val PROGRESS_GET_SUFFIX: String =
+        GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE.substringAfter(BOOK_HASH_PLACEHOLDER)
+
+    // Safe single path segment for a KOSync document hash (rejects traversal,
+    // slashes, query/fragment delimiters, whitespace, and control chars).
+    private val SAFE_DOCUMENT_ID_REGEX = Regex("""^[A-Za-z0-9_.-]+$""")
+
+    /**
+     * The single Accept-header rule for upstream requests: carry the local
+     * client's Accept when it sent one, otherwise the KOSync v1 default.
+     * Every upstream path (Test, engine, flusher) resolves Accept here —
+     * the transport deliberately does not guess (v0.1.0's forwarder had a
+     * second, hand-written path-matching fallback for this).
+     */
+    fun acceptHeader(presented: String?): String {
+        return presented?.takeIf { it.isNotBlank() } ?: ACCEPT_V1
+    }
+
+    /**
+     * Success body for the LOCAL /users/auth endpoint.
+     *
+     * The proxy accepts ANY credentials from local clients (see the security
+     * note on KosyncProxyEngine and LoopbackProxyServer): the listener binds
+     * 127.0.0.1 only, on a single-user device, so the presented pair is never
+     * validated and never forwarded upstream. The body carries both shapes
+     * KOSync clients accept (extracted into [GeneratedKosyncContract]): the
+     * reference server's `{"authorized":"OK"}` and Grimmory's `{"username":...}`.
+     * Never echoes configured upstream credentials — only what the local
+     * client presented (or empty string if omitted).
+     */
+    fun localAuthSuccessBody(presentedUsername: String?): String {
+        val obj = JSONObject()
+        obj.put(GeneratedKosyncContract.AUTH_OK_FIELD, GeneratedKosyncContract.AUTH_OK_VALUE)
+        obj.put(GeneratedKosyncContract.AUTH_USER_FIELD, presentedUsername?.takeIf { it.isNotBlank() } ?: "")
+        return obj.toString()
+    }
+
+    /**
+     * Success body for the LOCAL /users/create endpoint (answered locally for
+     * the same accept-any reason as /users/auth; nothing is created and
+     * nothing is forwarded — Grimmory has registration disabled).
+     */
+    fun localCreateSuccessBody(username: String?): String {
+        val obj = JSONObject()
+        obj.put(GeneratedKosyncContract.AUTH_USER_FIELD, username?.takeIf { it.isNotBlank() } ?: "")
+        return obj.toString()
+    }
+
+    /** Success body for the LOCAL /healthcheck endpoint. */
+    fun localHealthcheckBody(): String {
+        val obj = JSONObject()
+        obj.put(
+            GeneratedKosyncContract.HEALTHCHECK_STATE_FIELD,
+            GeneratedKosyncContract.HEALTHCHECK_STATE_VALUE
+        )
+        return obj.toString()
+    }
+
+    /** True when a cleaned route path is the KOSync auth-check route. */
+    fun isUsersAuthRoute(cleanPath: String): Boolean {
+        return cleanPath == GeneratedKosyncContract.AUTH_PATH ||
+            cleanPath.endsWith(GeneratedKosyncContract.AUTH_PATH)
+    }
+
+    /** True when a cleaned route path is the KOSync user-create route. */
+    fun isUsersCreateRoute(cleanPath: String): Boolean {
+        return cleanPath == GeneratedKosyncContract.CREATE_PATH ||
+            cleanPath.endsWith(GeneratedKosyncContract.CREATE_PATH)
+    }
+
+    /** True when a cleaned route path is the KOSync healthcheck route. */
+    fun isHealthcheckRoute(cleanPath: String): Boolean {
+        return cleanPath == GeneratedKosyncContract.HEALTHCHECK_PATH ||
+            cleanPath.endsWith(GeneratedKosyncContract.HEALTHCHECK_PATH)
+    }
 
     const val DEFAULT_FINISH_THRESHOLD = 0.995
     const val STATUS_UNOPENED = 0
@@ -51,14 +134,18 @@ object KosyncProtocol {
             return null
         }
 
-        val rawDoc = if (!obj.isNull("document")) obj.optString("document", "") else ""
+        val rawDoc = if (!obj.isNull(GeneratedKosyncContract.FIELD_DOCUMENT)) {
+            obj.optString(GeneratedKosyncContract.FIELD_DOCUMENT, "")
+        } else {
+            ""
+        }
         val document = rawDoc.trim().ifEmpty { fallbackDocument?.trim().orEmpty() }.lowercase()
         if (document.isEmpty()) {
             return null
         }
 
-        val percentage: Double? = if (!obj.isNull("percentage") && obj.has("percentage")) {
-            val raw = obj.opt("percentage")
+        val percentage: Double? = if (!obj.isNull(GeneratedKosyncContract.FIELD_PERCENTAGE) && obj.has(GeneratedKosyncContract.FIELD_PERCENTAGE)) {
+            val raw = obj.opt(GeneratedKosyncContract.FIELD_PERCENTAGE)
             val parsed = when (raw) {
                 is Number -> raw.toDouble()
                 is String -> raw.toDoubleOrNull()
@@ -69,26 +156,26 @@ object KosyncProtocol {
             null
         }
 
-        val progress = if (!obj.isNull("progress") && obj.has("progress")) {
-            obj.optString("progress").takeIf { it.isNotEmpty() }
+        val progress = if (!obj.isNull(GeneratedKosyncContract.FIELD_PROGRESS) && obj.has(GeneratedKosyncContract.FIELD_PROGRESS)) {
+            obj.optString(GeneratedKosyncContract.FIELD_PROGRESS).takeIf { it.isNotEmpty() }
         } else {
             null
         }
 
-        val device = if (!obj.isNull("device") && obj.has("device")) {
-            obj.optString("device").takeIf { it.isNotEmpty() }
+        val device = if (!obj.isNull(GeneratedKosyncContract.FIELD_DEVICE) && obj.has(GeneratedKosyncContract.FIELD_DEVICE)) {
+            obj.optString(GeneratedKosyncContract.FIELD_DEVICE).takeIf { it.isNotEmpty() }
         } else {
             null
         }
 
-        val deviceId = if (!obj.isNull("device_id") && obj.has("device_id")) {
-            obj.optString("device_id").takeIf { it.isNotEmpty() }
+        val deviceId = if (!obj.isNull(GeneratedKosyncContract.FIELD_DEVICE_ID) && obj.has(GeneratedKosyncContract.FIELD_DEVICE_ID)) {
+            obj.optString(GeneratedKosyncContract.FIELD_DEVICE_ID).takeIf { it.isNotEmpty() }
         } else {
             null
         }
 
-        val timestampSeconds: Long? = if (!obj.isNull("timestamp") && obj.has("timestamp")) {
-            val raw = obj.opt("timestamp")
+        val timestampSeconds: Long? = if (!obj.isNull(GeneratedKosyncContract.FIELD_TIMESTAMP) && obj.has(GeneratedKosyncContract.FIELD_TIMESTAMP)) {
+            val raw = obj.opt(GeneratedKosyncContract.FIELD_TIMESTAMP)
             val parsed = when (raw) {
                 is Number -> raw.toLong()
                 is String -> raw.toLongOrNull()
@@ -170,17 +257,47 @@ object KosyncProtocol {
 
     fun isPutProgressPath(pathAndQuery: String): Boolean {
         val clean = cleanRoutePath(pathAndQuery)
-        return clean == "/syncs/progress" || clean.endsWith("/syncs/progress")
+        return clean == GeneratedKosyncContract.PROGRESS_PUT_PATH ||
+            clean.endsWith(GeneratedKosyncContract.PROGRESS_PUT_PATH)
     }
 
-    fun extractDocumentFromGetProgressPath(pathAndQuery: String): String? {
+    /**
+     * Extracts the raw document ID segment from a GET progress path matching
+     * [GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE] (with optional base
+     * prefix), rejecting path-traversal segments (`.` / `..`) and non-segment
+     * characters. Preserves original case for upstream wire reconstruction.
+     */
+    fun extractRawDocumentFromGetProgressPath(pathAndQuery: String): String? {
         val clean = cleanRoutePath(pathAndQuery)
-        val marker = "/syncs/progress/"
-        val idx = clean.indexOf(marker)
+        if (PROGRESS_GET_SUFFIX.isNotEmpty() && !clean.endsWith(PROGRESS_GET_SUFFIX)) {
+            return null
+        }
+        val withoutSuffix = if (PROGRESS_GET_SUFFIX.isNotEmpty()) {
+            clean.removeSuffix(PROGRESS_GET_SUFFIX)
+        } else {
+            clean
+        }
+        val idx = withoutSuffix.lastIndexOf(PROGRESS_GET_PREFIX)
         if (idx < 0) return null
-        val doc = clean.substring(idx + marker.length)
-        if (doc.isEmpty() || doc.contains('/')) return null
-        return doc.lowercase()
+        val doc = withoutSuffix.substring(idx + PROGRESS_GET_PREFIX.length)
+        if (doc.isEmpty() || doc == "." || doc == ".." || !SAFE_DOCUMENT_ID_REGEX.matches(doc)) {
+            return null
+        }
+        return doc
+    }
+
+    /** Lowercased document hash extracted from a GET progress path, or null. */
+    fun extractDocumentFromGetProgressPath(pathAndQuery: String): String? {
+        return extractRawDocumentFromGetProgressPath(pathAndQuery)?.lowercase()
+    }
+
+    /**
+     * Builds the canonical upstream GET progress path directly from
+     * [GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE].
+     */
+    fun buildGetProgressPath(document: String): String {
+        return GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE
+            .replace(BOOK_HASH_PLACEHOLDER, document)
     }
 
     /**
@@ -197,9 +314,11 @@ object KosyncProtocol {
         if (trimmed.isEmpty() || trimmed.startsWith("[")) return false
         return try {
             val obj = JSONObject(trimmed)
-            val authorized = if (!obj.isNull("authorized")) obj.optString("authorized", "") else ""
-            if (authorized == "OK") return true
-            val username = if (!obj.isNull("username")) obj.optString("username", "") else ""
+            val okField = GeneratedKosyncContract.AUTH_OK_FIELD
+            val authorized = if (!obj.isNull(okField)) obj.optString(okField, "") else ""
+            if (authorized == GeneratedKosyncContract.AUTH_OK_VALUE) return true
+            val userField = GeneratedKosyncContract.AUTH_USER_FIELD
+            val username = if (!obj.isNull(userField)) obj.optString(userField, "") else ""
             if (username.isNotEmpty()) {
                 expectedUsername == null || username == expectedUsername
             } else {
@@ -216,8 +335,8 @@ object KosyncProtocol {
      */
     fun formatQueuedPutAck(document: String, timestampSeconds: Long): String {
         val obj = JSONObject()
-        obj.put("document", document)
-        obj.put("timestamp", timestampSeconds)
+        obj.put(GeneratedKosyncContract.FIELD_DOCUMENT, document)
+        obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, timestampSeconds)
         return obj.toString()
     }
 
@@ -228,8 +347,8 @@ object KosyncProtocol {
     fun enrichQueuedPayloadForGet(rawPutBody: String, createdAtMs: Long): String {
         return try {
             val obj = JSONObject(rawPutBody)
-            if (!obj.has("timestamp") || obj.isNull("timestamp")) {
-                obj.put("timestamp", createdAtMs / 1000L)
+            if (!obj.has(GeneratedKosyncContract.FIELD_TIMESTAMP) || obj.isNull(GeneratedKosyncContract.FIELD_TIMESTAMP)) {
+                obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, createdAtMs / 1000L)
             }
             obj.toString()
         } catch (_: Exception) {
@@ -242,7 +361,4 @@ object KosyncProtocol {
         val pct = (percentage.coerceIn(0.0, 1.0) * 100.0).roundToInt()
         return "$pct%"
     }
-
-    @Suppress("unused")
-    private fun ensureJsonArrayImport() = JSONArray()
 }

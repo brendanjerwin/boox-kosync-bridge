@@ -72,6 +72,34 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all { testTask ->
+            testTask.addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+                override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+                override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
+                override fun afterTest(
+                    testDescriptor: org.gradle.api.tasks.testing.TestDescriptor,
+                    result: org.gradle.api.tasks.testing.TestResult
+                ) {}
+
+                override fun afterSuite(
+                    suite: org.gradle.api.tasks.testing.TestDescriptor,
+                    result: org.gradle.api.tasks.testing.TestResult
+                ) {
+                    if (suite.parent == null) {
+                        println(
+                            "Unit test summary (${testTask.name}): ${result.testCount} executed, " +
+                                "${result.successfulTestCount} passed, ${result.failedTestCount} failed, " +
+                                "${result.skippedTestCount} skipped"
+                        )
+                        if (result.testCount == 0L) {
+                            throw org.gradle.api.GradleException(
+                                "Zero unit tests were executed by ${testTask.name}; refusing silent 0-test pass."
+                            )
+                        }
+                    }
+                }
+            })
+        }
     }
 
     packaging {

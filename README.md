@@ -54,8 +54,22 @@ when a reader app syncs to it.
 ### Protocol notes
 
 - KOSync auth is `x-auth-user` + `x-auth-key` headers, where the key
-  is the lowercase MD5 of the KOReader-sync password. The proxy
-  validates/forwards using these headers unchanged.
+  is the lowercase MD5 of the KOReader-sync password.
+- **Credential model (corrected in v0.1.1 — see POSTMORTEM.md):** the
+  proxy holds its OWN configured copy of the upstream credentials and
+  uses only those when forwarding — sync paths cannot pass presented
+  credentials or arbitrary headers through the transport type, and the
+  offline queue stores no credentials at all. Credentials presented by a
+  local client are accepted without validation and are NEVER forwarded:
+  `/users/auth`, `/users/create`, and `/healthcheck` are answered locally
+  with success (never echoing configured upstream credentials), and the
+  proxy exposes a closed 5-endpoint KOSync surface with no generic
+  passthrough. This is safe because the listener binds `127.0.0.1` only,
+  on a single-user device — do not widen the bind address. The KOSync
+  wire constants used by production code and the Grimmory contract test
+  double are deterministically generated from pinned public counterparty
+  sources (Grimmory, KOReader, reference `koreader-sync-server`, and
+  Kobalt) via `tools/generate_contract.py`.
 - KOSync has **no "get all progress" endpoint** — progress is per
   document hash. The proxy doesn't need one: it sees every update as
   it flows through.

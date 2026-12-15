@@ -52,24 +52,20 @@ class KosyncProtocolTest {
         assertNull(KosyncProtocol.mapPercentageToOnyx(null, 1700000000L, nowMs = 999L))
         assertNull(KosyncProtocol.mapPercentageToOnyx(0.0, 1700000000L, nowMs = 999L))
 
-        // Tiny non-zero percentage clamps to 1/100 (never 0/100 while reading)
         val tiny = KosyncProtocol.mapPercentageToOnyx(0.002, 1700000000L, nowMs = 999L)!!
         assertEquals(KosyncProtocol.STATUS_READING, tiny.readingStatus)
         assertEquals("1/100", tiny.progressText)
         assertEquals(1700000000_000L, tiny.lastAccessMs)
 
-        // Mid-book percentage
         val mid = KosyncProtocol.mapPercentageToOnyx(0.426, null, nowMs = 12345L)!!
         assertEquals(KosyncProtocol.STATUS_READING, mid.readingStatus)
         assertEquals("43/100", mid.progressText)
         assertEquals(12345L, mid.lastAccessMs)
 
-        // Near-end below finish threshold clamps to 99/100
         val nearEnd = KosyncProtocol.mapPercentageToOnyx(0.994, 1700000001L)!!
         assertEquals(KosyncProtocol.STATUS_READING, nearEnd.readingStatus)
         assertEquals("99/100", nearEnd.progressText)
 
-        // At/above finish threshold marks finished with "1/1"
         val finished = KosyncProtocol.mapPercentageToOnyx(0.995, 1700000002L)!!
         assertEquals(KosyncProtocol.STATUS_FINISHED, finished.readingStatus)
         assertEquals("1/1", finished.progressText)
@@ -84,16 +80,35 @@ class KosyncProtocolTest {
     }
 
     @Test
-    fun routeMatchingExtractsDocumentAndBuildsUpstreamUrl() {
+    fun routeMatchingExtractsDocumentRejectsTraversalAndBuildsCanonicalPaths() {
         assertTrue(KosyncProtocol.isPutProgressPath("/syncs/progress"))
         assertTrue(KosyncProtocol.isPutProgressPath("/syncs/progress/"))
+        assertTrue(KosyncProtocol.isPutProgressPath("/api/koreader/syncs/progress"))
         assertFalse(KosyncProtocol.isPutProgressPath("/syncs/progress/abc123"))
 
         assertEquals(
             "59d481d168cca6267322f150c5f6a2a3",
             KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")
         )
+        assertEquals(
+            "59D481D168CCA6267322F150C5F6A2A3",
+            KosyncProtocol.extractRawDocumentFromGetProgressPath("/api/koreader/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")
+        )
+        assertEquals(
+            "/syncs/progress/abc123",
+            KosyncProtocol.buildGetProgressPath("abc123")
+        )
+
+        // Reject missing segment, nested slashes, traversal, and invalid characters
         assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress"))
+        assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/.."))
+        assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/."))
+        assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/a/b"))
+        assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/..%2fadmin"))
+
+        assertTrue(KosyncProtocol.isHealthcheckRoute("/healthcheck"))
+        assertTrue(KosyncProtocol.isHealthcheckRoute("/api/koreader/healthcheck"))
+        assertEquals("""{"state":"OK"}""", KosyncProtocol.localHealthcheckBody())
 
         assertEquals(
             "https://books.example.com/api/koreader/syncs/progress",

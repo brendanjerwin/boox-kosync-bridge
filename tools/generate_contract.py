@@ -1,0 +1,959 @@
+#!/usr/bin/env python3
+"""
+Deterministically generate the KOSync protocol contract — for BOTH the
+production code and the Grimmory test double — from the ACTUAL source code
+of ALL FOUR pinned public counterparties:
+
+  1. Grimmory (upstream server):
+     grimmory-tools/grimmory @ 9b7772ce139f526640edd8cfd61bc5fe3b2c45f9
+  2. KOReader (reference client):
+     koreader/koreader @ fa594c68ebcac8241264623a3eae1ecef42f7c17
+  3. Reference koreader-sync-server (reference KOSync protocol):
+     koreader/koreader-sync-server @ 46ef6b84a3930b3f0265efac74899f2256c158f1
+  4. Kobalt (on-device Boox reader client):
+     nicoverbruggen/kobalt @ 288a2bdb7bb4019a6ee005e9c461b4933c4aa8cc
+
+Why this exists (see POSTMORTEM.md): v0.1.0's tests verified the app against
+a hand-written mock that encoded the app's own assumptions about the KOSync
+protocol, so two auth bugs shipped behind a green suite. The guard for that
+CLASS of bug is to make drift structurally impossible where feasible:
+
+1. Every extractable wire constant the PRODUCTION code uses — Grimmory's
+   route prefix, endpoint paths, header names, progress DTO field names,
+   auth user field, PLUS the client/reference-server Accept value, auth OK
+   body, user-create success status, and healthcheck route/body — is
+   generated into `app/src/main/.../GeneratedKosyncContract.kt` and
+   referenced by production code. There is no hand-written second copy to
+   drift.
+2. Counterparty consistency is cross-checked at generation time: headers,
+   routes, Accept value, auth response fields, and PUT-acknowledgement
+   fields extracted from Grimmory, KOReader, koreader-sync-server, and
+   Kobalt must agree, or the generator exits non-zero.
+3. The test double (`GrimmoryContract.kt` + `GrimmoryStubDispatcher`) is
+   generated from the same extraction, so tests verify the app against the
+   counterparty's contract, not the app's assumptions.
+
+If any counterparty changes an extracted behaviour, regenerating changes the
+generated files and CI (`--check`) or contract tests fail loudly. If an
+expected pattern is NOT FOUND in a source file, this script exits non-zero
+and generates nothing: a loud failure, never a silent fallback to stale
+assumptions.
+
+Usage:
+    python3 tools/generate_contract.py [--ref <grimmory-ref>] [--check]
+
+    --ref    Grimmory git ref to extract from (default: pinned commit below).
+    --check  Generate in memory and diff against the committed files;
+             exit non-zero if any differ (used by CI to prove the committed
+             contract is exactly what the pinned sources produce).
+
+Network discipline: every fetch has a per-call timeout, an overall deadline,
+and exponential-backoff retries with jitter for transient failures; each
+retry re-resolves the endpoint (fresh connection) rather than pinning a
+cached address.
+"""
+
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.request
+
+GRIMMORY_REPO = "grimmory-tools/grimmory"
+GRIMMORY_PINNED_REF = "9b7772ce139f526640edd8cfd61bc5fe3b2c45f9"
+
+KOREADER_REPO = "koreader/koreader"
+KOREADER_PINNED_REF = "fa594c68ebcac8241264623a3eae1ecef42f7c17"
+
+SYNC_SERVER_REPO = "koreader/koreader-sync-server"
+SYNC_SERVER_PINNED_REF = "46ef6b84a3930b3f0265efac74899f2256c158f1"
+
+KOBALT_REPO = "nicoverbruggen/kobalt"
+KOBALT_PINNED_REF = "288a2bdb7bb4019a6ee005e9c461b4933c4aa8cc"
+
+RAW_BASE = "https://raw.githubusercontent.com/{repo}/{ref}"
+
+GRIMMORY_FILES = {
+    "controller": "backend/src/main/java/org/booklore/controller/KoreaderController.java",
+    "service": "backend/src/main/java/org/booklore/service/koreader/KoreaderService.java",
+    "user_service": "backend/src/main/java/org/booklore/service/koreader/KoreaderUserService.java",
+    "md5_util": "backend/src/main/java/org/booklore/util/Md5Util.java",
+    "auth_filter": "backend/src/main/java/org/booklore/config/security/filter/KoreaderAuthFilter.java",
+    "auth_check_filter": "backend/src/main/java/org/booklore/config/security/filter/AuthenticationCheckFilter.java",
+    "security_config": "backend/src/main/java/org/booklore/config/security/SecurityConfig.java",
+    "progress_dto": "backend/src/main/java/org/booklore/model/dto/progress/KoreaderProgress.java",
+}
+
+KOREADER_FILES = {
+    "client": "plugins/kosync.koplugin/KOSyncClient.lua",
+    "api_spec": "plugins/kosync.koplugin/api.json",
+}
+
+SYNC_SERVER_FILES = {
+    "routes": "config/routes.lua",
+    "controller": "app/controllers/1/syncs_controller.lua",
+}
+
+KOBALT_FILES = {
+    "kosync": "src/sync/kosync.cpp",
+    "transport": "src/sync/kosync_transport.cpp",
+    "progress": "src/sync/kosync_progress.cpp",
+}
+
+# Test-only fixture account. The stub "stores" MD5(fixture password) exactly
+# the way Grimmory's KoreaderUserService stores MD5(rawPassword), so tests
+# exercise the real derivation on both sides.
+FIXTURE_USERNAME = "contract-user"
+FIXTURE_PASSWORD = "grimmory-contract-fixture"
+
+OUTPUTS = {
+    "prod": "app/src/main/java/com/booxkosync/bridge/kosync/GeneratedKosyncContract.kt",
+    "test": "app/src/test/java/com/booxkosync/bridge/contract/GrimmoryContract.kt",
+}
+
+PER_CALL_TIMEOUT_S = 20
+OVERALL_DEADLINE_S = 180
+MAX_ATTEMPTS = 4
+
+
+def fetch(url: str, deadline: float) -> str:
+    """Fetch with per-call timeout, overall deadline, backoff + jitter retries."""
+    last_error: Exception | None = None
+    for attempt in range(MAX_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "boox-kosync-bridge-contract-generator"}
+            )
+            with urllib.request.urlopen(req, timeout=min(PER_CALL_TIMEOUT_S, remaining)) as resp:
+                return resp.read().decode("utf-8")
+        except Exception as exc:  # transient network failure: retry with backoff
+            last_error = exc
+            if attempt + 1 < MAX_ATTEMPTS:
+                backoff = min(2 ** attempt, 8) + random.uniform(0, 0.5)
+                time.sleep(min(backoff, max(0.0, deadline - time.monotonic())))
+    raise SystemExit(f"ERROR: failed to fetch {url} after {MAX_ATTEMPTS} attempts: {last_error}")
+
+
+def _fail(what: str, pattern: str) -> SystemExit:
+    return SystemExit(
+        f"ERROR: contract extraction FAILED — could not find {what} "
+        f"(pattern: {pattern!r}). Counterparty source has changed shape; "
+        "the contract must be re-derived by a human, not guessed."
+    )
+
+
+def extract(pattern: str, text: str, what: str, flags: int = 0) -> str:
+    m = re.search(pattern, text, flags)
+    if not m:
+        raise _fail(what, pattern)
+    return m.group(1)
+
+
+def extract_groups(pattern: str, text: str, what: str, flags: int = 0) -> tuple[str, ...]:
+    m = re.search(pattern, text, flags)
+    if not m:
+        raise _fail(what, pattern)
+    return m.groups()
+
+
+def extract_brace_block(pattern: str, text: str, what: str, flags: int = 0) -> str:
+    """Match a header ending just before or at '{', then return the brace-balanced body."""
+    m = re.search(pattern, text, flags)
+    if not m:
+        raise _fail(what, pattern)
+    open_idx = text.find("{", m.end() - 1)
+    if open_idx < 0:
+        raise _fail(what, pattern)
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+    raise _fail(f"{what} (unterminated brace block)", pattern)
+
+
+def require_pattern(pattern: str, text: str, what: str, flags: int = 0) -> None:
+    if not re.search(pattern, text, flags):
+        raise _fail(what, pattern)
+
+
+def require(needle: str, text: str, what: str) -> None:
+    if needle not in text:
+        raise SystemExit(
+            f"ERROR: contract extraction FAILED — expected {what} "
+            f"({needle!r}) not present in counterparty source."
+        )
+
+
+def require_equal(actual: object, expected: object, what: str) -> None:
+    if actual != expected:
+        raise SystemExit(
+            f"ERROR: cross-counterparty contract mismatch for {what}: "
+            f"got {actual!r}, expected {expected!r}."
+        )
+
+
+def kotlin_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def strip_json_trailing_commas(raw: str) -> str:
+    # KOReader's api.json uses Lua-friendly trailing commas.
+    return re.sub(r",(\s*[\]}])", r"\1", raw)
+
+
+def main() -> int:
+    grimmory_ref = GRIMMORY_PINNED_REF
+    check_only = False
+    args = sys.argv[1:]
+    while args:
+        arg = args.pop(0)
+        if arg == "--ref":
+            grimmory_ref = args.pop(0)
+        elif arg == "--check":
+            check_only = True
+        else:
+            raise SystemExit(f"ERROR: unknown argument {arg!r}")
+
+    deadline = time.monotonic() + OVERALL_DEADLINE_S
+
+    def fetch_repo(repo: str, ref: str, files: dict[str, str]) -> dict[str, str]:
+        base = RAW_BASE.format(repo=repo, ref=ref)
+        return {name: fetch(f"{base}/{path}", deadline) for name, path in files.items()}
+
+    g = fetch_repo(GRIMMORY_REPO, grimmory_ref, GRIMMORY_FILES)
+    kr = fetch_repo(KOREADER_REPO, KOREADER_PINNED_REF, KOREADER_FILES)
+    ref_srv = fetch_repo(SYNC_SERVER_REPO, SYNC_SERVER_PINNED_REF, SYNC_SERVER_FILES)
+    kb = fetch_repo(KOBALT_REPO, KOBALT_PINNED_REF, KOBALT_FILES)
+
+    # =========================================================================
+    # 1. Extract upstream server contract from Grimmory
+    # =========================================================================
+    route_prefix = extract(
+        r'@RequestMapping\("([^"]+)"\)',
+        g["controller"],
+        "Grimmory KoreaderController @RequestMapping route prefix",
+    )
+    auth_path = extract(
+        r'@GetMapping\("([^"]+)"\)\s+public\s+[^{]+\bauthorizeUser\(',
+        g["controller"],
+        "Grimmory GET authorizeUser mapping",
+        re.DOTALL,
+    )
+    create_path = extract(
+        r'@PostMapping\("([^"]+)"\)\s+public\s+[^{]+\bcreateUser\(',
+        g["controller"],
+        "Grimmory POST createUser mapping",
+        re.DOTALL,
+    )
+    create_body_block = extract_brace_block(
+        r'public\s+ResponseEntity<\?>\s+createUser\([^{]+\{',
+        g["controller"],
+        "Grimmory createUser method body",
+        re.DOTALL,
+    )
+    require("HttpStatus.FORBIDDEN", create_body_block, "Grimmory createUser returning 403 FORBIDDEN")
+    create_status = 403
+    create_error = extract(
+        r'Map\.of\("error",\s*"([^"]+)"\)',
+        create_body_block,
+        "Grimmory createUser error body",
+    )
+    progress_get_template = extract(
+        r'@GetMapping\("([^"]+)"\)\s+public\s+[^{]+\bgetProgress\(',
+        g["controller"],
+        "Grimmory GET getProgress mapping",
+        re.DOTALL,
+    )
+    if "{bookHash}" not in progress_get_template:
+        raise _fail("Grimmory {bookHash} placeholder in getProgress mapping", "{bookHash}")
+    progress_put_path = extract(
+        r'@PutMapping\("([^"]+)"\)\s+public\s+[^{]+\bupdateProgress\(',
+        g["controller"],
+        "Grimmory PUT updateProgress mapping",
+        re.DOTALL,
+    )
+    update_body_block = extract_brace_block(
+        r'public\s+ResponseEntity<\?>\s+updateProgress\([^{]+\{',
+        g["controller"],
+        "Grimmory updateProgress method body",
+        re.DOTALL,
+    )
+    progress_status_value = extract(
+        r'Map\.of\("status",\s*"([^"]+)"\)',
+        update_body_block,
+        "Grimmory updateProgress success status body",
+    )
+
+    # Authorize response body key + auth vs sync-checked auth separation
+    auth_service_block = extract_brace_block(
+        r'public\s+ResponseEntity<Map<String,\s*String>>\s+authorizeUser\(\)\s*\{',
+        g["service"],
+        "Grimmory KoreaderService.authorizeUser body",
+        re.DOTALL,
+    )
+    require("getAuthDetails()", auth_service_block, "authorizeUser using non-sync-checked getAuthDetails()")
+    if "getAuthDetailsWithSyncCheck()" in auth_service_block:
+        raise SystemExit("ERROR: Grimmory authorizeUser unexpectedly gates on syncEnabled")
+    auth_user_field = extract(
+        r'Map\.of\("([^"]+)",\s*authDetails\.getUsername\(\)\)',
+        auth_service_block,
+        "Grimmory authorizeUser response key",
+    )
+
+    get_progress_block = extract_brace_block(
+        r'public\s+KoreaderProgress\s+getProgress\([^{]+\{',
+        g["service"],
+        "Grimmory getProgress body",
+        re.DOTALL,
+    )
+    require("getAuthDetailsWithSyncCheck()", get_progress_block, "Grimmory getProgress gating on syncEnabled")
+    save_progress_block = extract_brace_block(
+        r'public\s+void\s+saveProgress\([^{]+\{',
+        g["service"],
+        "Grimmory saveProgress body",
+        re.DOTALL,
+    )
+    require("getAuthDetailsWithSyncCheck()", save_progress_block, "Grimmory saveProgress gating on syncEnabled")
+    ensure_sync_block = extract_brace_block(
+        r'private\s+void\s+ensureSyncEnabled\([^{]+\{',
+        g["service"],
+        "Grimmory ensureSyncEnabled method",
+        re.DOTALL,
+    )
+    require("ApiError.GENERIC_UNAUTHORIZED", ensure_sync_block, "ensureSyncEnabled throwing 401 GENERIC_UNAUTHORIZED")
+    find_user_progress_block = extract_brace_block(
+        r'private\s+UserBookProgressEntity\s+findUserProgress\([^{]+\{',
+        g["service"],
+        "Grimmory findUserProgress method",
+        re.DOTALL,
+    )
+    no_progress_message = extract(
+        r'GENERIC_NOT_FOUND\.createException\("([^"]+)"\)',
+        find_user_progress_block,
+        "Grimmory findUserProgress 404 message",
+    )
+    find_book_block = extract_brace_block(
+        r'private\s+BookEntity\s+findBookByHash\([^{]+\{',
+        g["service"],
+        "Grimmory findBookByHash method",
+        re.DOTALL,
+    )
+    require("GENERIC_NOT_FOUND.createException(", find_book_block, "Grimmory findBookByHash throwing 404 GENERIC_NOT_FOUND")
+
+    # Progress DTO field names in declaration order (Jackson serializes @Data fields verbatim)
+    dto_fields = re.findall(
+        r'private\s+(?:Long|String|Float|Integer|Double)\s+(\w+)\s*;',
+        g["progress_dto"],
+    )
+    if len(dto_fields) < 4:
+        raise _fail("Grimmory KoreaderProgress DTO fields", "private <type> <name>;")
+    for expected_field in ("document", "percentage", "progress", "timestamp"):
+        if expected_field not in dto_fields:
+            raise _fail(f"Grimmory KoreaderProgress DTO field {expected_field!r}", "private <type> <name>;")
+
+    # Credential derivation + Spring Security filter chain
+    require("Md5Util.md5Hex(rawPassword)", g["user_service"], "Grimmory storing Md5Util.md5Hex(rawPassword)")
+    require("setPasswordMD5(md5Password)", g["user_service"], "Grimmory saving passwordMD5")
+    require('MessageDigest.getInstance("MD5")', g["md5_util"], "Grimmory Md5Util using MD5")
+    require("StandardCharsets.UTF_8", g["md5_util"], "Grimmory Md5Util using UTF-8")
+    require('"%02x"', g["md5_util"], "Grimmory Md5Util formatting lowercase hex (%02x)")
+
+    header_user = extract(
+        r'String username = request\.getHeader\("([^"]+)"\)',
+        g["auth_filter"],
+        "Grimmory KoreaderAuthFilter username header",
+    )
+    header_key = extract(
+        r'String key = request\.getHeader\("([^"]+)"\)',
+        g["auth_filter"],
+        "Grimmory KoreaderAuthFilter key header",
+    )
+    require("HexFormat.of().parseHex", g["auth_filter"], "Grimmory auth filter hex-decoding x-auth-key")
+    require("MessageDigest.isEqual", g["auth_filter"], "Grimmory auth filter constant-time byte compare")
+
+    security_chain_block = extract_brace_block(
+        r'koreaderSecurityChain\([^{]+\{',
+        g["security_config"],
+        "Grimmory koreaderSecurityChain configuration",
+        re.DOTALL,
+    )
+    require(f'.securityMatcher("{route_prefix}/**")', security_chain_block, "koreaderSecurityChain matching route prefix")
+    require("koreaderAuthFilter", security_chain_block, "koreaderSecurityChain installing KoreaderAuthFilter")
+    require("authenticationCheckFilter", security_chain_block, "koreaderSecurityChain installing AuthenticationCheckFilter")
+    require("HttpServletResponse.SC_UNAUTHORIZED", g["auth_check_filter"], "AuthenticationCheckFilter sending 401")
+
+    # =========================================================================
+    # 2. Extract & cross-check KOReader reference client contract
+    # =========================================================================
+    accept_v1 = extract(
+        r'req\.headers\["accept"\]\s*=\s*"([^"]+)"',
+        kr["client"],
+        "KOReader KOSyncClient Accept header",
+    )
+    kr_header_user = extract(
+        r'req\.headers\["([^"]+)"\]\s*=\s*args\.username',
+        kr["client"],
+        "KOReader KOSyncClient username header",
+    )
+    kr_header_key = extract(
+        r'req\.headers\["([^"]+)"\]\s*=\s*args\.userkey',
+        kr["client"],
+        "KOReader KOSyncClient key header",
+    )
+    require_equal(kr_header_user, header_user, "username header (KOReader vs Grimmory)")
+    require_equal(kr_header_key, header_key, "key header (KOReader vs Grimmory)")
+
+    create_success_status = int(extract(
+        r'function KOSyncClient:register\b.*?return\s+res\.status\s*==\s*(\d+)',
+        kr["client"],
+        "KOReader KOSyncClient:register expected HTTP status",
+        re.DOTALL,
+    ))
+    require_pattern(
+        r'function KOSyncClient:authorize\b.*?return\s+res\.status\s*==\s*200',
+        kr["client"],
+        "KOReader KOSyncClient:authorize expecting HTTP 200",
+        re.DOTALL,
+    )
+    require_pattern(
+        r'function KOSyncClient:update_progress\b.*?res\.status\s*==\s*200',
+        kr["client"],
+        "KOReader KOSyncClient:update_progress expecting HTTP 200",
+        re.DOTALL,
+    )
+    require_pattern(
+        r'function KOSyncClient:get_progress\b.*?res\.status\s*==\s*200',
+        kr["client"],
+        "KOReader KOSyncClient:get_progress expecting HTTP 200",
+        re.DOTALL,
+    )
+
+    api_spec = json.loads(strip_json_trailing_commas(kr["api_spec"]))
+    methods = api_spec["methods"]
+    require_equal(methods["authorize"]["path"], auth_path, "auth path (KOReader api.json vs Grimmory)")
+    require_equal(methods["register"]["path"], create_path, "create path (KOReader api.json vs Grimmory)")
+    require_equal(methods["update_progress"]["path"], progress_put_path, "PUT progress path (KOReader api.json vs Grimmory)")
+    require_equal(
+        methods["get_progress"]["path"].replace(":document", "{bookHash}"),
+        progress_get_template,
+        "GET progress path template (KOReader api.json vs Grimmory)",
+    )
+
+    # =========================================================================
+    # 3. Extract & cross-check reference koreader-sync-server protocol
+    # =========================================================================
+    healthcheck_path = extract(
+        r'v1:GET\("([^"]+)",\s*\{[^}]*action\s*=\s*"healthcheck"',
+        ref_srv["routes"],
+        "reference koreader-sync-server healthcheck route",
+    )
+    require(f'v1:GET("{auth_path}"', ref_srv["routes"], "reference server GET /users/auth route")
+    require(f'v1:POST("{create_path}"', ref_srv["routes"], "reference server POST /users/create route")
+    require(f'v1:PUT("{progress_put_path}"', ref_srv["routes"], "reference server PUT /syncs/progress route")
+
+    auth_ok_field, auth_ok_value = extract_groups(
+        r'function SyncsController:auth_user\(\).*?return\s+200,\s*\{\s*(\w+)\s*=\s*"([^"]+)"\s*\}',
+        ref_srv["controller"],
+        "reference server auth_user success body",
+        re.DOTALL,
+    )
+    ref_create_status, ref_create_user_field = extract_groups(
+        r'function SyncsController:create_user\(\).*?return\s+(\d+),\s*\{\s*(\w+)\s*=\s*self\.request\.body\.username\s*\}',
+        ref_srv["controller"],
+        "reference server create_user success response",
+        re.DOTALL,
+    )
+    require_equal(int(ref_create_status), create_success_status, "create success status (reference server vs KOReader)")
+    require_equal(ref_create_user_field, auth_user_field, "create user field (reference server vs Grimmory)")
+
+    healthcheck_state_field, healthcheck_state_value = extract_groups(
+        r'function SyncsController:healthcheck\(\).*?return\s+200,\s*\{\s*(\w+)\s*=\s*[\'"]([^\'"]+)[\'"]\s*\}',
+        ref_srv["controller"],
+        "reference server healthcheck body",
+        re.DOTALL,
+    )
+    require_pattern(
+        r'function SyncsController:update_progress\(\).*?return\s+200,\s*\{\s*document\s*=\s*doc,\s*timestamp\s*=\s*timestamp,?\s*\}',
+        ref_srv["controller"],
+        "reference server PUT ack {document, timestamp}",
+        re.DOTALL,
+    )
+
+    # =========================================================================
+    # 4. Cross-check Kobalt client acceptance contract
+    # =========================================================================
+    kb_accept = extract(
+        r'request\.setRawHeader\("Accept",\s*"([^"]+)"\)',
+        kb["transport"],
+        "Kobalt Accept header",
+    )
+    require_equal(kb_accept, accept_v1, "Accept header (Kobalt vs KOReader)")
+    require(f'request.setRawHeader("{header_user}"', kb["transport"], "Kobalt username header")
+    require(f'request.setRawHeader("{header_key}"', kb["transport"], "Kobalt key header")
+
+    # Kobalt auth acceptance: {"authorized":"OK"} OR single-key {"username": username}
+    require(
+        f'object.value("{auth_ok_field}").toString() == "{auth_ok_value}"',
+        kb["kosync"],
+        "Kobalt accepting reference auth_ok body",
+    )
+    require(
+        f'object.value("{auth_user_field}").toString() == username',
+        kb["kosync"],
+        "Kobalt accepting Grimmory username auth body",
+    )
+    # Kobalt 5xx is server_error (NOT auth_error), justifying bridge local 502 on upstream 401/403 GET
+    require_pattern(
+        r'if\s*\(status\s*==\s*401\)\s*return\s*"kosync\.auth_error"',
+        kb["transport"],
+        "Kobalt treating HTTP 401 as auth_error",
+    )
+    require_pattern(
+        r'if\s*\(status\s*>=\s*500\)\s*return\s*"kosync\.server_error"',
+        kb["transport"],
+        "Kobalt treating HTTP 5xx as server_error (non-auth)",
+    )
+    # Kobalt PUT ack accepts {"document": ...} (queued ack) OR {"status": "progress updated"} (Grimmory)
+    require(
+        f'response.contains("document")',
+        kb["progress"],
+        "Kobalt acknowledgesProgress checking document field",
+    )
+    require(
+        f'response.value("status").toString() == "{progress_status_value}"',
+        kb["progress"],
+        "Kobalt acknowledgesProgress accepting Grimmory status body",
+    )
+    require(
+        f'object.value("message").toString() == "{no_progress_message}"',
+        kb["progress"],
+        "Kobalt missingProgress matching Grimmory no-progress 404 message",
+    )
+
+    # =========================================================================
+    # 5. Fixture + known-answer vectors (independent MD5 implementation)
+    # =========================================================================
+    def md5_hex(s: str) -> str:
+        return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+    fixture_md5 = md5_hex(FIXTURE_PASSWORD)
+    kat_inputs = [
+        "",
+        "password",
+        "The quick brown fox jumps over the lazy dog",
+        FIXTURE_PASSWORD,
+        # Non-ASCII UTF-8 vector: proves UTF-8 encoding (would fail under ISO-8859-1/ASCII)
+        "café-pässwörd-日本語",
+    ]
+    kat_lines = ",\n        ".join(
+        f'"{kotlin_escape(s)}" to "{md5_hex(s)}"' for s in kat_inputs
+    )
+
+    common = {
+        "@@GRIMMORY_REF@@": grimmory_ref,
+        "@@KOREADER_REF@@": KOREADER_PINNED_REF,
+        "@@SYNC_SERVER_REF@@": SYNC_SERVER_PINNED_REF,
+        "@@KOBALT_REF@@": KOBALT_PINNED_REF,
+        "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
+        "@@AUTH_PATH@@": kotlin_escape(auth_path),
+        "@@CREATE_PATH@@": kotlin_escape(create_path),
+        "@@PROGRESS_PUT_PATH@@": kotlin_escape(progress_put_path),
+        "@@PROGRESS_GET_TEMPLATE@@": kotlin_escape(progress_get_template),
+        "@@HEALTHCHECK_PATH@@": kotlin_escape(healthcheck_path),
+        "@@HEADER_USER@@": kotlin_escape(header_user),
+        "@@HEADER_KEY@@": kotlin_escape(header_key),
+        "@@ACCEPT_V1@@": kotlin_escape(accept_v1),
+        "@@AUTH_OK_FIELD@@": kotlin_escape(auth_ok_field),
+        "@@AUTH_OK_VALUE@@": kotlin_escape(auth_ok_value),
+        "@@AUTH_USER_FIELD@@": kotlin_escape(auth_user_field),
+        "@@CREATE_SUCCESS_STATUS@@": str(create_success_status),
+        "@@HEALTHCHECK_STATE_FIELD@@": kotlin_escape(healthcheck_state_field),
+        "@@HEALTHCHECK_STATE_VALUE@@": kotlin_escape(healthcheck_state_value),
+    }
+
+    prod = PROD_TEMPLATE
+    field_consts = "\n    ".join(
+        f'const val FIELD_{name.upper()} = "{kotlin_escape(name)}"' for name in dto_fields
+    )
+    for token, value in {**common, "@@FIELD_CONSTS@@": field_consts}.items():
+        if token not in prod:
+            raise SystemExit(f"ERROR: prod template token {token} missing — generator bug")
+        prod = prod.replace(token, value)
+
+    test = TEST_TEMPLATE
+    test_replacements = {
+        "@@GRIMMORY_REF@@": grimmory_ref,
+        "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
+        "@@AUTH_PATH@@": kotlin_escape(auth_path),
+        "@@CREATE_PATH@@": kotlin_escape(create_path),
+        "@@CREATE_STATUS@@": str(create_status),
+        "@@CREATE_ERROR@@": kotlin_escape(create_error),
+        "@@PROGRESS_PUT_PATH@@": kotlin_escape(progress_put_path),
+        "@@PROGRESS_GET_TEMPLATE@@": kotlin_escape(progress_get_template),
+        "@@PROGRESS_STATUS_VALUE@@": kotlin_escape(progress_status_value),
+        "@@NO_PROGRESS_MESSAGE@@": kotlin_escape(no_progress_message),
+        "@@HEADER_USER@@": kotlin_escape(header_user),
+        "@@HEADER_KEY@@": kotlin_escape(header_key),
+        "@@AUTH_USER_FIELD@@": kotlin_escape(auth_user_field),
+        "@@FIXTURE_USERNAME@@": kotlin_escape(FIXTURE_USERNAME),
+        "@@FIXTURE_PASSWORD@@": kotlin_escape(FIXTURE_PASSWORD),
+        "@@FIXTURE_MD5@@": fixture_md5,
+        "@@KAT_LINES@@": kat_lines,
+        "@@DTO_FIELDS@@": ", ".join(f'"{kotlin_escape(name)}"' for name in dto_fields),
+    }
+    for token, value in test_replacements.items():
+        if token not in test:
+            raise SystemExit(f"ERROR: test template token {token} missing — generator bug")
+        test = test.replace(token, value)
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    generated = {"prod": prod, "test": test}
+
+    if check_only:
+        ok = True
+        for key, rel in OUTPUTS.items():
+            path = os.path.join(repo_root, rel)
+            with open(path, "r", encoding="utf-8") as fh:
+                committed = fh.read()
+            if committed != generated[key]:
+                print(
+                    f"ERROR: committed {rel} differs from a fresh generation "
+                    "from the pinned counterparty sources. Regenerate with: "
+                    "python3 tools/generate_contract.py",
+                    file=sys.stderr,
+                )
+                ok = False
+        if ok:
+            print("OK: committed contract files match all four pinned counterparty sources.")
+            return 0
+        return 1
+
+    for key, rel in OUTPUTS.items():
+        path = os.path.join(repo_root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(generated[key])
+        print(f"Wrote {rel}")
+    return 0
+
+
+PROD_TEMPLATE = '''package com.booxkosync.bridge.kosync
+
+// ============================================================================
+// GENERATED FILE — DO NOT EDIT BY HAND.
+// Generated by: tools/generate_contract.py
+// Sources (cross-checked at generation time):
+//   - Grimmory (upstream):  github.com/grimmory-tools/grimmory @ @@GRIMMORY_REF@@
+//   - KOReader (client):    github.com/koreader/koreader @ @@KOREADER_REF@@
+//   - Sync server (ref):    github.com/koreader/koreader-sync-server @ @@SYNC_SERVER_REF@@
+//   - Kobalt (client):      github.com/nicoverbruggen/kobalt @ @@KOBALT_REF@@
+//
+// PRODUCTION code references these constants instead of hand-writing its own
+// copies of counterparty wire constants. If any pinned counterparty changes
+// a route, header, Accept value, auth shape, healthcheck shape, or progress
+// DTO field, regenerating updates this file and every consumer at once, and
+// CI (`generate_contract.py --check`) or contract tests fail loudly.
+// ============================================================================
+
+object GeneratedKosyncContract {
+    const val ROUTE_PREFIX = "@@ROUTE_PREFIX@@"
+    const val AUTH_PATH = "@@AUTH_PATH@@"
+    const val CREATE_PATH = "@@CREATE_PATH@@"
+    const val PROGRESS_PUT_PATH = "@@PROGRESS_PUT_PATH@@"
+    const val PROGRESS_GET_PATH_TEMPLATE = "@@PROGRESS_GET_TEMPLATE@@"
+    const val HEALTHCHECK_PATH = "@@HEALTHCHECK_PATH@@"
+
+    const val HEADER_USER = "@@HEADER_USER@@"
+    const val HEADER_KEY = "@@HEADER_KEY@@"
+    const val ACCEPT_V1 = "@@ACCEPT_V1@@"
+
+    // Local & upstream auth / registration / healthcheck wire shapes.
+    const val AUTH_OK_FIELD = "@@AUTH_OK_FIELD@@"
+    const val AUTH_OK_VALUE = "@@AUTH_OK_VALUE@@"
+    const val AUTH_USER_FIELD = "@@AUTH_USER_FIELD@@"
+    const val CREATE_SUCCESS_STATUS = @@CREATE_SUCCESS_STATUS@@
+    const val HEALTHCHECK_STATE_FIELD = "@@HEALTHCHECK_STATE_FIELD@@"
+    const val HEALTHCHECK_STATE_VALUE = "@@HEALTHCHECK_STATE_VALUE@@"
+
+    // KoreaderProgress DTO field names (Jackson serialization names).
+    @@FIELD_CONSTS@@
+}
+'''
+
+TEST_TEMPLATE = '''package com.booxkosync.bridge.contract
+
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
+
+// ============================================================================
+// GENERATED FILE — DO NOT EDIT BY HAND.
+// Generated by: tools/generate_contract.py
+// Source: github.com/grimmory-tools/grimmory @ @@GRIMMORY_REF@@
+//
+// EXTRACTED FROM SOURCE (mechanical; the generator fails if any of these
+// patterns disappears from Grimmory's code): route prefix, method-anchored
+// endpoint paths, header names, the credential model (server stores
+// MD5(rawPassword) via MessageDigest("MD5") over UTF-8 as lowercase hex and
+// compares hex-decoded bytes via MessageDigest.isEqual), SecurityConfig's
+// koreaderSecurityChain installing KoreaderAuthFilter +
+// AuthenticationCheckFilter (401 on unauthenticated requests), the auth
+// success body key {"@@AUTH_USER_FIELD@@": ...}, the progress-update success
+// body, the /users/create status AND error body, the KoreaderProgress DTO
+// field names, the syncEnabled gate on progress endpoints (and its absence
+// on /users/auth), and findUserProgress's 404 message.
+//
+// HAND-MODELLED BEHAVIOUR (written by a human to mirror the extracted
+// facts; NOT itself extracted): the dispatcher's control flow. Its outcomes
+// mirror the real Spring Security + service chain:
+//   - KoreaderAuthFilter authenticates valid (x-auth-user, hex x-auth-key)
+//     pairs by decoding both hex strings and comparing with
+//     MessageDigest.isEqual; any missing header, unknown user, non-hex key,
+//     or byte mismatch leaves the request unauthenticated.
+//   - AuthenticationCheckFilter rejects unauthenticated requests to ANY
+//     /api/koreader/** route (including unauthenticated /users/create) with
+//     HTTP 401 before the controller is reached.
+//   - Authenticated progress requests additionally pass through
+//     ensureSyncEnabled (401 when disabled); /users/auth does not.
+//   - Unknown books (GrimmoryStubDispatcher.unknownDocuments) return 404;
+//     known books with no stored progress return 404 with Grimmory's
+//     extracted "No progress found" shape.
+//   - GET progress responses are assembled from stored PUT fields using
+//     exactly the extracted DTO field names.
+// ============================================================================
+
+object GrimmoryContract {
+    const val SOURCE_REPO = "grimmory-tools/grimmory"
+    const val SOURCE_REF = "@@GRIMMORY_REF@@"
+
+    const val ROUTE_PREFIX = "@@ROUTE_PREFIX@@"
+    const val AUTH_PATH = "@@AUTH_PATH@@"
+    const val CREATE_PATH = "@@CREATE_PATH@@"
+    const val CREATE_STATUS = @@CREATE_STATUS@@
+    const val CREATE_ERROR_MESSAGE = "@@CREATE_ERROR@@"
+    const val PROGRESS_PUT_PATH = "@@PROGRESS_PUT_PATH@@"
+    const val PROGRESS_GET_PATH_TEMPLATE = "@@PROGRESS_GET_TEMPLATE@@"
+    const val PROGRESS_UPDATE_STATUS_VALUE = "@@PROGRESS_STATUS_VALUE@@"
+    const val NO_PROGRESS_MESSAGE = "@@NO_PROGRESS_MESSAGE@@"
+
+    const val HEADER_USER = "@@HEADER_USER@@"
+    const val HEADER_KEY = "@@HEADER_KEY@@"
+    const val AUTH_USER_FIELD = "@@AUTH_USER_FIELD@@"
+
+    /** KoreaderProgress DTO field names, in declaration order. */
+    val PROGRESS_FIELDS: List<String> = listOf(@@DTO_FIELDS@@)
+
+    /** Test-only fixture account, as the stub "stores" it server-side. */
+    const val FIXTURE_USERNAME = "@@FIXTURE_USERNAME@@"
+    const val FIXTURE_PASSWORD = "@@FIXTURE_PASSWORD@@"
+
+    /** MD5(FIXTURE_PASSWORD) — what Grimmory stores and what a correct client sends. */
+    const val FIXTURE_STORED_MD5 = "@@FIXTURE_MD5@@"
+
+    /**
+     * MD5 known-answer vectors computed by the generator with an independent
+     * implementation (Python hashlib), including non-ASCII UTF-8 input.
+     * The app's hasher must reproduce every one of them; together with the
+     * extraction checks in the generator this pins the app's key derivation
+     * to Grimmory's Md5Util semantics (MD5 over UTF-8 bytes, lowercase hex).
+     */
+    val MD5_KNOWN_ANSWERS: List<Pair<String, String>> = listOf(
+        @@KAT_LINES@@
+    )
+}
+
+/**
+ * A MockWebServer dispatcher that behaves like Grimmory's KOSync endpoints
+ * as generated above. See the file header for which parts are extracted and
+ * which are hand-modelled.
+ */
+class GrimmoryStubDispatcher : Dispatcher() {
+
+    val recordedRequests = CopyOnWriteArrayList<RecordedRequest>()
+
+    /**
+     * Mirrors the per-user syncEnabled flag: when false, progress endpoints
+     * reject even valid credentials (401) while /users/auth still succeeds —
+     * KoreaderService.getAuthDetailsWithSyncCheck vs getAuthDetails.
+     */
+    @Volatile
+    var syncEnabled: Boolean = true
+
+    /**
+     * Document hashes the stub should treat as unknown books: PUT/GET for
+     * one of these returns 404, mirroring findBookByHash's NOT_FOUND.
+     */
+    val unknownDocuments: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
+
+    private val progressByDocument = mutableMapOf<String, JSONObject>()
+
+    private val progressGetPrefix: String =
+        GrimmoryContract.PROGRESS_GET_PATH_TEMPLATE.substringBefore("{bookHash}")
+    private val progressGetSuffix: String =
+        GrimmoryContract.PROGRESS_GET_PATH_TEMPLATE.substringAfter("{bookHash}")
+    private val documentField: String =
+        GrimmoryContract.PROGRESS_FIELDS.first { it == "document" }
+
+    /** Seed a document as if a previous successful PUT stored it. */
+    fun seedProgress(document: String, bodyJson: String) {
+        synchronized(progressByDocument) {
+            progressByDocument[document.lowercase()] = JSONObject(bodyJson)
+        }
+    }
+
+    fun lastRequestTo(pathSuffix: String): RecordedRequest? {
+        return recordedRequests.lastOrNull { it.path?.endsWith(pathSuffix) == true }
+    }
+
+    override fun dispatch(request: RecordedRequest): MockResponse {
+        recordedRequests.add(request)
+        val path = request.path ?: return MockResponse().setResponseCode(404)
+        if (!path.startsWith(GrimmoryContract.ROUTE_PREFIX)) {
+            return json(404, """{"message":"Not Found"}""")
+        }
+        val route = path.removePrefix(GrimmoryContract.ROUTE_PREFIX)
+
+        // SecurityConfig.koreaderSecurityChain runs KoreaderAuthFilter then
+        // AuthenticationCheckFilter on ALL /api/koreader/** routes before
+        // KoreaderController is ever invoked.
+        if (!isAuthorized(request)) {
+            return unauthorized()
+        }
+
+        val getDoc = extractGetBookHash(route)
+
+        return when {
+            request.method == "GET" && route == GrimmoryContract.AUTH_PATH -> {
+                json(200, """{"${GrimmoryContract.AUTH_USER_FIELD}":"${GrimmoryContract.FIXTURE_USERNAME}"}""")
+            }
+
+            request.method == "POST" && route == GrimmoryContract.CREATE_PATH -> {
+                // Registration is disabled server-side in Grimmory.
+                json(
+                    GrimmoryContract.CREATE_STATUS,
+                    """{"error":"${GrimmoryContract.CREATE_ERROR_MESSAGE}"}"""
+                )
+            }
+
+            request.method == "PUT" && route == GrimmoryContract.PROGRESS_PUT_PATH -> {
+                if (!syncEnabled) {
+                    unauthorized()
+                } else {
+                    // Clone: reading the recorded buffer directly would
+                    // consume it and break later test assertions on it.
+                    val body = request.body.clone().readUtf8()
+                    val parsed = try { JSONObject(body) } catch (_: Exception) { null }
+                    val doc = parsed?.optString(documentField, "")?.lowercase().orEmpty()
+                    when {
+                        doc.isEmpty() -> json(400, """{"message":"Bad Request"}""")
+                        unknownDocuments.contains(doc) ->
+                            json(404, """{"status":404,"message":"Book not found for hash $doc","timestamp":"2026-01-01T00:00:00Z"}""")
+                        else -> {
+                            seedProgress(doc, body)
+                            json(200, """{"status":"${GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE}"}""")
+                        }
+                    }
+                }
+            }
+
+            request.method == "GET" && getDoc != null -> {
+                if (!syncEnabled) {
+                    unauthorized()
+                } else {
+                    val doc = getDoc.lowercase()
+                    val stored = synchronized(progressByDocument) { progressByDocument[doc] }
+                    when {
+                        unknownDocuments.contains(doc) ->
+                            json(404, """{"status":404,"message":"Book not found for hash $doc","timestamp":"2026-01-01T00:00:00Z"}""")
+                        stored != null -> {
+                            // Assemble the response from exactly the extracted
+                            // DTO fields — the shape getProgress returns.
+                            val out = JSONObject()
+                            for (field in GrimmoryContract.PROGRESS_FIELDS) {
+                                if (stored.has(field)) out.put(field, stored.get(field))
+                            }
+                            json(200, out.toString())
+                        }
+                        else ->
+                            json(404, """{"status":404,"message":"${GrimmoryContract.NO_PROGRESS_MESSAGE}","timestamp":"2026-01-01T00:00:00Z"}""")
+                    }
+                }
+            }
+
+            else -> json(404, """{"message":"Not Found"}""")
+        }
+    }
+
+    private fun extractGetBookHash(route: String): String? {
+        if (!route.startsWith(progressGetPrefix)) return null
+        if (progressGetSuffix.isNotEmpty() && !route.endsWith(progressGetSuffix)) return null
+        val candidate = route.removePrefix(progressGetPrefix).removeSuffix(progressGetSuffix)
+        return candidate.takeIf { it.isNotEmpty() && !it.contains('/') }
+    }
+
+    /**
+     * Mirrors KoreaderAuthFilter literally: decodes both stored passwordMD5
+     * and presented x-auth-key from hex into raw bytes (rejecting odd-length
+     * or non-hex input) and compares with MessageDigest.isEqual.
+     */
+    private fun isAuthorized(request: RecordedRequest): Boolean {
+        val user = request.getHeader(GrimmoryContract.HEADER_USER) ?: return false
+        val key = request.getHeader(GrimmoryContract.HEADER_KEY) ?: return false
+        if (user != GrimmoryContract.FIXTURE_USERNAME) return false
+        val expectedBytes = parseHexOrNull(GrimmoryContract.FIXTURE_STORED_MD5) ?: return false
+        val actualBytes = parseHexOrNull(key) ?: return false
+        return MessageDigest.isEqual(expectedBytes, actualBytes)
+    }
+
+    private fun parseHexOrNull(hex: String): ByteArray? {
+        if (hex.length % 2 != 0) return null
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    private fun unauthorized(): MockResponse = json(401, """{"message":"Unauthorized"}""")
+
+    private fun json(code: Int, body: String): MockResponse {
+        return MockResponse()
+            .setResponseCode(code)
+            .setHeader("Content-Type", "application/json")
+            .setBody(body)
+    }
+}
+'''
+
+if __name__ == "__main__":
+    sys.exit(main())

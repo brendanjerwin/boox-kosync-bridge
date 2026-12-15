@@ -53,7 +53,7 @@ class KosyncProxyService : Service() {
 
         val metadataStore = OnyxMetadataStore(this)
         val onyxWriter = OnyxBookSyncWriter(this, metadataStore, hashCacheDb)
-        val forwarder = OkHttpUpstreamForwarder()
+        val forwarder = OkHttpUpstreamForwarder(configStore)
         val retryScheduler = UpstreamFlushWorker.createScheduler(this)
 
         proxyEngine = KosyncProxyEngine(
