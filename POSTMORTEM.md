@@ -334,10 +334,98 @@ declared counterparty contracts ungeneratable:
   `x-auth-user`/`x-auth-key` headers and use HTTP Basic Auth; Boox KOSync
   Bridge deliberately targets standard KOSync header auth only.
 
-## Follow-ups (v0.1.2)
+## Addendum (v0.1.2) — Deceptive HTTP 401 on wrong upstream API prefix (`/api/v1/users/auth`)
+
+**What happened on-device with v0.1.1.** Local auth (Bug 2) succeeded
+live on the Boox. The v0.1.1 Test Upstream diagnostic immediately revealed
+what v0.1.0 had hidden:
+
+> `401 Unauthorized on api/v1/users/auth`
+
+**Root cause (verified by raw curl + Grimmory source).**
+1. Raw `curl` against the live Grimmory instance with the owner's
+   `[KOSYNC_CREDS]` (`x-auth-user` + `x-auth-key = MD5(password)`) proved
+   the credential pair was valid:
+   - `GET <grimmory>/api/koreader/users/auth` → **HTTP 200** `{"username":"..."}`
+   - `GET <grimmory>/api/v1/users/auth` → **HTTP 401**
+     `{"status":401,"error":"Unauthorized","path":"/api/v1/users/auth"}`
+   - `GET <grimmory>/users/auth` → **HTTP 200 `text/html`** Angular SPA
+     fallback (`<title>Grimmory</title>`)
+2. In Grimmory's `SecurityConfig.java` (`@Order(10)` `jwtApiSecurityChain`),
+   **any** `/api/**` route outside `/api/koreader/**` — including
+   `/api/v1/**` (the native REST/OPDS prefix users commonly paste) and
+   `/api/v1/koreader/**` — is matched by `jwtAuthenticationFilter` +
+   `authenticationCheckFilter`. Because KOSync clients send `x-auth-*`
+   instead of a JWT Bearer token, Grimmory returns **HTTP 401 Unauthorized**
+   rather than 404, masquerading as bad credentials. Meanwhile, entering
+   the bare server root (`https://<grimmory>`) hits the Angular SPA
+   fallback (`200 text/html`), producing a confusing non-JSON failure.
+3. Boox KOSync Bridge's `KosyncProtocol.normalizeBaseUrl` only trimmed
+   slashes and did no endpoint normalization or discovery (unlike Kobalt's
+   `Transport::discoverServer`, which probes `<root>/` without credentials
+   and auto-resolves `<title>Grimmory</title>` → `/api/koreader`).
+
+**Bug class:** *misleading auth failures caused by a user entering a valid
+server origin, non-KOSync API prefix (`/api/v1`), or pasted endpoint path
+(`/users/auth`), which the app concatenates blindly instead of normalizing
+or discovering the canonical same-origin KOSync endpoint.*
+
+**Class-level structural fix (v0.1.2, preserving full generic KOSync
+compatibility):**
+
+1. **Deterministic endpoint-suffix normalization (`KosyncProtocol.normalizeBaseUrl`):**
+   strips accidentally pasted KOSync endpoint suffixes (`/users/auth`,
+   `/users/create`, `/syncs/progress`, `/syncs/progress/<doc>`,
+   `/healthcheck`) while leaving generic base URLs untouched.
+2. **Credential-free, same-origin endpoint discovery
+   (`OkHttpUpstreamForwarder.discoverKosyncEndpoint`):** when `Test
+   Upstream` receives a plausible wrong-path status (`401`, `404`, `405`,
+   or non-KOSync `200` HTML — never on `3xx` redirects), and on `Save &
+   Restart`, probes `<root>/` on the **exact same `scheme://host:port`**
+   with `Accept: text/html`, **zero credentials**, no cookies, no
+   redirects, 1.5s timeout, and a 128 KiB read cap. If `<title>` matches
+   Grimmory or BookOrbit (extracted by `tools/generate_contract.py` from
+   Grimmory's `frontend/src/index.html` and Kobalt's `kosync_transport.cpp`),
+   it resolves the canonical path (`/api/koreader` or `/api/v1/koreader`)
+   and updates the settings URL field. Generic KOSync servers (e.g.
+   `sync.koreader.rocks` or self-hosted servers returning `200` on the
+   entered URL) take **zero** discovery requests on Test and are left
+   untouched on Save.
+3. **Contract-generated stub fidelity + sharper diagnostics:**
+   `tools/generate_contract.py` now extracts Grimmory's `index.html`
+   `<title>`, verifies `jwtApiSecurityChain` guards `"/api/**"`, and
+   cross-checks Kobalt's discovery titles/prefixes. `GrimmoryStubDispatcher`
+   reproduces both the `/api/v1` deceptive 401 and the root SPA HTML
+   fallback, tested end-to-end in `GrimmoryContractTest`. When discovery
+   cannot identify the host (e.g., behind a reverse proxy with a custom
+   landing page), Test still reports explicit HTML-vs-JSON and `/api/v1`
+   path hints alongside the exact URL hit.
+4. **Live end-to-end verification (`LiveGrimmoryHarness`):** opt-in
+   `./gradlew :app:runLiveGrimmoryHarness` verified the app's real
+   `KosyncProtocol`, `OkHttpUpstreamForwarder`, `PartialMd5Hasher`,
+   `LoopbackProxyServer`, and `KosyncProxyEngine` live against the real
+   Grimmory server across all four user URL shapes (`/api/v1`, root,
+   pasted `/users/auth`, canonical `/api/koreader`) using `[KOSYNC_CREDS]`,
+   plus a non-destructive real-book GET → PUT → KOSync read-back →
+   Grimmory native REST API read-back (`[GRIMMORY_ACCOUNT_CREDS]`,
+   confirming server-side `lastReadTime` persistence) → exact restore.
+
+**Adversarial check (v0.1.2):**
+- Does discovery weaken security? No: probes send zero credentials/cookies,
+  refuse redirects, cap body size/timeout, and only alter the path on the
+  exact same origin.
+- Does discovery couple the app to Grimmory? No: generic KOSync servers
+  succeed on the first request with zero discovery probes and fail open to
+  the normalized entered URL.
+- Residual risk: a Grimmory/BookOrbit instance fronted by an auth gateway
+  or custom reverse proxy whose `/` does not return `<title>Grimmory</title>`
+  will not auto-discover; it falls back cleanly to the explicit URL +
+  `/api/v1`/HTML diagnostic messages.
+
+## Follow-ups (v0.1.3)
 
 - **Explicit verification of Kobalt / KOReader optional document metadata
-  pass-through.** Verified from primary sources for v0.1.2 pickup:
+  pass-through.** Verified from primary sources for v0.1.3 pickup:
   - *Kobalt* (`nicoverbruggen/kobalt @ 288a2bdb`: `src/sync/kosync_progress.h:25-28`,
     `src/sync/kosync_progress.cpp:126-154`, `src/sync/kosync.cpp:618-619`,
     and Android worker `KosyncWork.java:164-170`): when opt-in
@@ -353,10 +441,19 @@ declared counterparty contracts ungeneratable:
     `FAIL_ON_UNKNOWN_PROPERTIES` disabled, so Grimmory silently ignores
     unknown fields like `metadata`, while other custom KOSync servers may
     store them).
-  - *Current v0.1.1 proxy posture:* both live forwarding
+  - *Current proxy posture:* both live forwarding
     (`KosyncProxyEngine.handlePutProgress` sending `request.body` verbatim)
     and the offline queue (`SqlitePendingUpdateStore` storing raw
     `request_body` text without re-serialization) already preserve unknown
-    fields; v0.1.2 will add explicit direct + offline-queued byte-for-byte
+    fields; v0.1.3 will add explicit direct + offline-queued byte-for-byte
     pass-through tests and contract coverage for `metadata` and arbitrary
     unknown fields.
+  - **Mandatory live verification requirement for v0.1.3:** do NOT rely
+    only on local stubs. Run `LiveGrimmoryHarness` (extended with metadata
+    payloads on both direct and offline-queued paths) against the real
+    Grimmory server using the saved KOReader-sync credentials in
+    `$KOSYNC_CREDS_FILE` (`[KOSYNC_CREDS]`, `/api/koreader/**`
+    only — never print or commit them), AND read back server-side
+    persisted state via Grimmory's native REST API (`/api/v1/**`) using
+    the server's Grimmory account credentials (`[GRIMMORY_ACCOUNT_CREDS]`,
+    never mixed with `[KOSYNC_CREDS]` and never printed).

@@ -115,4 +115,48 @@ class KosyncProtocolTest {
             KosyncProtocol.buildUpstreamUrl("https://books.example.com/api/koreader/", "/syncs/progress")
         )
     }
+
+    @Test
+    fun normalizeBaseUrlStripsPastedKosyncEndpointsWithoutBreakingGenericUrls() {
+        assertEquals("https://sync.koreader.rocks", KosyncProtocol.normalizeBaseUrl("https://sync.koreader.rocks/"))
+        assertEquals("https://sync.koreader.rocks", KosyncProtocol.normalizeBaseUrl("https://sync.koreader.rocks/users/auth"))
+        assertEquals("https://host.example/api/koreader", KosyncProtocol.normalizeBaseUrl("https://host.example/api/koreader/users/auth/"))
+        assertEquals("https://host.example/api/koreader", KosyncProtocol.normalizeBaseUrl("https://host.example/api/koreader/users/create"))
+        assertEquals("https://host.example/api/koreader", KosyncProtocol.normalizeBaseUrl("https://host.example/api/koreader/syncs/progress"))
+        assertEquals(
+            "https://host.example/api/koreader",
+            KosyncProtocol.normalizeBaseUrl("https://host.example/api/koreader/syncs/progress/59d481d168cca6267322f150c5f6a2a3")
+        )
+        assertEquals("https://host.example", KosyncProtocol.normalizeBaseUrl("https://host.example/healthcheck"))
+        // Generic custom prefix stays intact
+        assertEquals("https://host.example/custom-sync", KosyncProtocol.normalizeBaseUrl("https://host.example/custom-sync/"))
+    }
+
+    @Test
+    fun discoveryRootCandidatesAndHtmlTitleParsingSupportGrimmoryBookOrbitAndGeneric() {
+        assertEquals(
+            listOf("https://grimmory.example"),
+            KosyncProtocol.discoveryRootCandidates("https://grimmory.example/api/v1")
+        )
+        assertEquals(
+            listOf("https://grimmory.example"),
+            KosyncProtocol.discoveryRootCandidates("https://grimmory.example/api/v1/koreader")
+        )
+        assertEquals(
+            listOf("https://grimmory.example/books", "https://grimmory.example"),
+            KosyncProtocol.discoveryRootCandidates("https://grimmory.example/books/api/v1")
+        )
+
+        assertEquals(
+            GeneratedKosyncContract.ROUTE_PREFIX,
+            KosyncProtocol.parseDiscoveredRoutePrefixFromHtml("<!doctype html><html><head><title>Grimmory</title></head></html>")
+        )
+        assertEquals(
+            GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX,
+            KosyncProtocol.parseDiscoveredRoutePrefixFromHtml("<html><head><title>  BookOrbit  </title></head></html>")
+        )
+        assertNull(
+            KosyncProtocol.parseDiscoveredRoutePrefixFromHtml("<html><head><title>Some Other App</title></head></html>")
+        )
+    }
 }

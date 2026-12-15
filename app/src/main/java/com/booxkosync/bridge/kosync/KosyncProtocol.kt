@@ -235,7 +235,110 @@ object KosyncProtocol {
         }
     }
 
-    fun normalizeBaseUrl(rawUrl: String): String = rawUrl.trim().trimEnd('/')
+    private val DISCOVERY_TITLE_REGEX = Regex(
+        """<title>\s*(${Regex.escape(GeneratedKosyncContract.GRIMMORY_HTML_TITLE)}|${Regex.escape(GeneratedKosyncContract.BOOKORBIT_HTML_TITLE)})\s*</title>""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val KNOWN_API_DISCOVERY_SUFFIXES = listOf(
+        GeneratedKosyncContract.ROUTE_PREFIX,
+        GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX,
+        "/api/v1",
+        "/api"
+    )
+
+    /**
+     * Normalizes a user-supplied KOSync server base URL: trims whitespace and
+     * trailing slashes, and strips any accidentally pasted KOSync endpoint
+     * suffix (`/users/auth`, `/users/create`, `/syncs/progress`,
+     * `/syncs/progress/<doc>`, `/healthcheck`).
+     *
+     * Remains 100% generic: never appends a server-specific prefix like
+     * `/api/koreader` blindly.
+     */
+    fun normalizeBaseUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+
+        val schemeIdx = trimmed.indexOf("://")
+        val pathStart = if (schemeIdx >= 0) trimmed.indexOf('/', schemeIdx + 3) else -1
+        if (pathStart < 0) return trimmed
+
+        val origin = trimmed.substring(0, pathStart)
+        var path = trimmed.substring(pathStart)
+
+        val exactEndpointSuffixes = listOf(
+            GeneratedKosyncContract.AUTH_PATH,
+            GeneratedKosyncContract.CREATE_PATH,
+            GeneratedKosyncContract.PROGRESS_PUT_PATH,
+            GeneratedKosyncContract.HEALTHCHECK_PATH
+        )
+        for (suffix in exactEndpointSuffixes) {
+            if (path.endsWith(suffix)) {
+                path = path.removeSuffix(suffix)
+                return (origin + path).trimEnd('/')
+            }
+        }
+
+        // Also strip pasted GET progress URLs like .../syncs/progress/<hash>
+        val rawDoc = extractRawDocumentFromGetProgressPath(path)
+        if (rawDoc != null) {
+            val fullGetSuffix = buildGetProgressPath(rawDoc)
+            if (path.endsWith(fullGetSuffix)) {
+                path = path.removeSuffix(fullGetSuffix)
+                return (origin + path).trimEnd('/')
+            }
+        }
+
+        return trimmed
+    }
+
+    /**
+     * Derives candidate same-origin web-root base URLs to probe during
+     * credential-free endpoint discovery (mirroring Kobalt's `discoverServer`).
+     *
+     * Strips known API path suffixes (`/api/koreader`, `/api/v1/koreader`,
+     * `/api/v1`, `/api`) so e.g. `https://host/api/v1` probes `https://host/`
+     * and `https://host/books/api/v1` probes `https://host/books/` then
+     * `https://host/`. Always preserves exact `scheme://host[:port]`.
+     */
+    fun discoveryRootCandidates(normalizedBaseUrl: String): List<String> {
+        val clean = normalizeBaseUrl(normalizedBaseUrl)
+        val schemeIdx = clean.indexOf("://")
+        if (schemeIdx < 0) return emptyList()
+        val pathStart = clean.indexOf('/', schemeIdx + 3)
+        val origin = if (pathStart >= 0) clean.substring(0, pathStart) else clean
+        var path = if (pathStart >= 0) clean.substring(pathStart) else ""
+
+        for (suffix in KNOWN_API_DISCOVERY_SUFFIXES) {
+            if (path.equals(suffix, ignoreCase = true) || path.endsWith(suffix, ignoreCase = true)) {
+                path = path.substring(0, path.length - suffix.length)
+                break
+            }
+        }
+
+        val candidates = LinkedHashSet<String>()
+        val strippedRoot = (origin + path).trimEnd('/')
+        if (strippedRoot.isNotEmpty()) candidates.add(strippedRoot)
+        candidates.add(origin)
+        return candidates.toList()
+    }
+
+    /**
+     * Parses a credential-free root HTML page for known KOSync-hosting server
+     * `<title>` signatures (generated from Grimmory + Kobalt sources) and
+     * returns the matching KOSync route prefix, or null for generic servers.
+     */
+    fun parseDiscoveredRoutePrefixFromHtml(html: String): String? {
+        val brand = DISCOVERY_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1) ?: return null
+        return when {
+            brand.equals(GeneratedKosyncContract.GRIMMORY_HTML_TITLE, ignoreCase = true) ->
+                GeneratedKosyncContract.ROUTE_PREFIX
+            brand.equals(GeneratedKosyncContract.BOOKORBIT_HTML_TITLE, ignoreCase = true) ->
+                GeneratedKosyncContract.BOOKORBIT_ROUTE_PREFIX
+            else -> null
+        }
+    }
 
     fun buildUpstreamUrl(baseUrl: String, requestPathAndQuery: String): String {
         val cleanBase = normalizeBaseUrl(baseUrl)

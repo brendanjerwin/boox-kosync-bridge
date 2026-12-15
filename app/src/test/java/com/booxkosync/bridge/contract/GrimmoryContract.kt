@@ -48,6 +48,7 @@ object GrimmoryContract {
     const val SOURCE_REF = "9b7772ce139f526640edd8cfd61bc5fe3b2c45f9"
 
     const val ROUTE_PREFIX = "/api/koreader"
+    const val HTML_TITLE = "Grimmory"
     const val AUTH_PATH = "/users/auth"
     const val CREATE_PATH = "/users/create"
     const val CREATE_STATUS = 403
@@ -134,7 +135,25 @@ class GrimmoryStubDispatcher : Dispatcher() {
     override fun dispatch(request: RecordedRequest): MockResponse {
         recordedRequests.add(request)
         val path = request.path ?: return MockResponse().setResponseCode(404)
+        // Mirror Grimmory's SecurityConfig routing outside /api/koreader:
+        //  - Any other /api/** path (e.g. /api/v1/users/auth, /api/users/auth)
+        //    hits jwtApiSecurityChain (expects JWT, not x-auth-*), so
+        //    AuthenticationCheckFilter returns a deceptive 401 Unauthorized.
+        //  - Non-API GET paths (including "/" and "/users/auth") serve the
+        //    Angular SPA index.html containing <title>Grimmory</title>.
         if (!path.startsWith(GrimmoryContract.ROUTE_PREFIX)) {
+            if (path == "/api" || path.startsWith("/api/")) {
+                return json(
+                    401,
+                    """{"timestamp":"2026-01-01T00:00:00Z","status":401,"error":"Unauthorized","path":"$path"}"""
+                )
+            }
+            if (request.method == "GET") {
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/html;charset=UTF-8")
+                    .setBody("<!doctype html><html><head><title>${GrimmoryContract.HTML_TITLE}</title></head><body></body></html>")
+            }
             return json(404, """{"message":"Not Found"}""")
         }
         val route = path.removePrefix(GrimmoryContract.ROUTE_PREFIX)

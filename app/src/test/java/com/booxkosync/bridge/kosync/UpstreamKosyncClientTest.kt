@@ -152,12 +152,15 @@ class UpstreamKosyncClientTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"authorized":"OK"}"""))
         val refResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(refResult is AuthTestResult.Success)
+        assertEquals(1, server.requestCount) // Generic KOSync server: zero discovery overhead
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"username":"alice"}"""))
         val grimmoryResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(grimmoryResult is AuthTestResult.Success)
 
+        // Direct 401 + non-matching root HTML (404) -> reports 401 diagnostics without leaking key
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"Unauthorized"}"""))
+        server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         val badResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(badResult is AuthTestResult.Failure)
         val msg = (badResult as AuthTestResult.Failure).message
@@ -168,11 +171,60 @@ class UpstreamKosyncClientTest {
         assertFalse("key must never appear in error message", msg.contains(secretKey))
 
         server.enqueue(MockResponse().setResponseCode(401).setBody(""))
+        server.enqueue(MockResponse().setResponseCode(404).setBody(""))
         val emptyBodyResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue((emptyBodyResult as AuthTestResult.Failure).message.contains("(empty)"))
 
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
+        server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         val notFoundResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue((notFoundResult as AuthTestResult.Failure).message.contains(GeneratedKosyncContract.ROUTE_PREFIX))
+
+        // Unknown web server returning HTML 200 on /users/auth gives an explicit HTML diagnostic
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
+        )
+        val htmlResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        assertTrue(htmlResult is AuthTestResult.Failure)
+        assertTrue((htmlResult as AuthTestResult.Failure).message.contains("HTML instead of KOSync JSON"))
+    }
+
+    @Test
+    fun verifyCredentialsDiscoversBookOrbitEndpointAndNeverSendsCredsOnDiscoveryProbe() {
+        val secretKey = "0123456789abcdef0123456789abcdef"
+        val recorded = java.util.concurrent.CopyOnWriteArrayList<okhttp3.mockwebserver.RecordedRequest>()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                recorded.add(request)
+                return when (request.path) {
+                    "/", "/users/auth" -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/html")
+                        .setBody("<!doctype html><html><head><title>BookOrbit</title></head></html>")
+                    "/api/v1/koreader/users/auth" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"username":"alice"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val result = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        assertTrue("expected Success, got $result", result is AuthTestResult.Success)
+        val resolved = (result as AuthTestResult.Success).resolvedBaseUrl
+        assertTrue("expected BookOrbit prefix, got $resolved", resolved?.endsWith("/api/v1/koreader") == true)
+
+        val rootProbe = recorded.first { it.path == "/" }
+        assertNull("discovery probe MUST NOT send x-auth-user", rootProbe.getHeader(GeneratedKosyncContract.HEADER_USER))
+        assertNull("discovery probe MUST NOT send x-auth-key", rootProbe.getHeader(GeneratedKosyncContract.HEADER_KEY))
     }
 }

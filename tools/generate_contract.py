@@ -85,6 +85,7 @@ GRIMMORY_FILES = {
     "auth_check_filter": "backend/src/main/java/org/booklore/config/security/filter/AuthenticationCheckFilter.java",
     "security_config": "backend/src/main/java/org/booklore/config/security/SecurityConfig.java",
     "progress_dto": "backend/src/main/java/org/booklore/model/dto/progress/KoreaderProgress.java",
+    "index_html": "frontend/src/index.html",
 }
 
 KOREADER_FILES = {
@@ -405,6 +406,25 @@ def main() -> int:
     require("authenticationCheckFilter", security_chain_block, "koreaderSecurityChain installing AuthenticationCheckFilter")
     require("HttpServletResponse.SC_UNAUTHORIZED", g["auth_check_filter"], "AuthenticationCheckFilter sending 401")
 
+    # Grimmory HTML root title (used by credential-free endpoint discovery when
+    # a user enters the server root or /api/v1 instead of /api/koreader).
+    grimmory_html_title = extract(
+        r'<title>\s*([^<]+?)\s*</title>',
+        g["index_html"],
+        "Grimmory frontend index.html <title>",
+    )
+    # Verify jwtApiSecurityChain guards /api/** (explains why entering
+    # /api, /api/v1, or /api/v1/koreader returns a deceptive 401 instead of 404).
+    jwt_chain_block = extract_brace_block(
+        r'jwtApiSecurityChain\([^{]+\{',
+        g["security_config"],
+        "Grimmory jwtApiSecurityChain configuration",
+        re.DOTALL,
+    )
+    require('"/api/**"', jwt_chain_block, "Grimmory jwtApiSecurityChain matching /api/**")
+    require("jwtAuthenticationFilter", jwt_chain_block, "Grimmory jwtApiSecurityChain using JWT filter")
+    require("authenticationCheckFilter", jwt_chain_block, "Grimmory jwtApiSecurityChain using AuthenticationCheckFilter")
+
     # =========================================================================
     # 2. Extract & cross-check KOReader reference client contract
     # =========================================================================
@@ -552,6 +572,25 @@ def main() -> int:
         kb["progress"],
         "Kobalt missingProgress matching Grimmory no-progress 404 message",
     )
+    # Cross-check Kobalt's credential-free HTML title discovery paths
+    kb_grimmory_path = extract(
+        r'grimmoryPath\s*=\s*QStringLiteral\("([^"]+)"\)',
+        kb["transport"],
+        "Kobalt Grimmory discovery route prefix",
+    )
+    require_equal(kb_grimmory_path, route_prefix, "Grimmory discovery prefix (Kobalt vs Grimmory)")
+    bookorbit_route_prefix = extract(
+        r'bookorbitPath\s*=\s*QStringLiteral\("([^"]+)"\)',
+        kb["transport"],
+        "Kobalt BookOrbit discovery route prefix",
+    )
+    kb_brand_a, kb_brand_b = extract_groups(
+        r'<title>\\\\s\*\((\w+)\|(\w+)\)\\\\s\*</title>',
+        kb["transport"],
+        "Kobalt HTML title discovery brands",
+    )
+    require_equal(kb_brand_a, grimmory_html_title, "Grimmory HTML title (Kobalt vs Grimmory index.html)")
+    bookorbit_html_title = kb_brand_b
 
     # =========================================================================
     # 5. Fixture + known-answer vectors (independent MD5 implementation)
@@ -578,6 +617,9 @@ def main() -> int:
         "@@SYNC_SERVER_REF@@": SYNC_SERVER_PINNED_REF,
         "@@KOBALT_REF@@": KOBALT_PINNED_REF,
         "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
+        "@@BOOKORBIT_ROUTE_PREFIX@@": kotlin_escape(bookorbit_route_prefix),
+        "@@GRIMMORY_HTML_TITLE@@": kotlin_escape(grimmory_html_title),
+        "@@BOOKORBIT_HTML_TITLE@@": kotlin_escape(bookorbit_html_title),
         "@@AUTH_PATH@@": kotlin_escape(auth_path),
         "@@CREATE_PATH@@": kotlin_escape(create_path),
         "@@PROGRESS_PUT_PATH@@": kotlin_escape(progress_put_path),
@@ -607,6 +649,7 @@ def main() -> int:
     test_replacements = {
         "@@GRIMMORY_REF@@": grimmory_ref,
         "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
+        "@@GRIMMORY_HTML_TITLE@@": kotlin_escape(grimmory_html_title),
         "@@AUTH_PATH@@": kotlin_escape(auth_path),
         "@@CREATE_PATH@@": kotlin_escape(create_path),
         "@@CREATE_STATUS@@": str(create_status),
@@ -680,6 +723,10 @@ PROD_TEMPLATE = '''package com.booxkosync.bridge.kosync
 
 object GeneratedKosyncContract {
     const val ROUTE_PREFIX = "@@ROUTE_PREFIX@@"
+    const val BOOKORBIT_ROUTE_PREFIX = "@@BOOKORBIT_ROUTE_PREFIX@@"
+    const val GRIMMORY_HTML_TITLE = "@@GRIMMORY_HTML_TITLE@@"
+    const val BOOKORBIT_HTML_TITLE = "@@BOOKORBIT_HTML_TITLE@@"
+
     const val AUTH_PATH = "@@AUTH_PATH@@"
     const val CREATE_PATH = "@@CREATE_PATH@@"
     const val PROGRESS_PUT_PATH = "@@PROGRESS_PUT_PATH@@"
@@ -753,6 +800,7 @@ object GrimmoryContract {
     const val SOURCE_REF = "@@GRIMMORY_REF@@"
 
     const val ROUTE_PREFIX = "@@ROUTE_PREFIX@@"
+    const val HTML_TITLE = "@@GRIMMORY_HTML_TITLE@@"
     const val AUTH_PATH = "@@AUTH_PATH@@"
     const val CREATE_PATH = "@@CREATE_PATH@@"
     const val CREATE_STATUS = @@CREATE_STATUS@@
@@ -835,7 +883,25 @@ class GrimmoryStubDispatcher : Dispatcher() {
     override fun dispatch(request: RecordedRequest): MockResponse {
         recordedRequests.add(request)
         val path = request.path ?: return MockResponse().setResponseCode(404)
+        // Mirror Grimmory's SecurityConfig routing outside /api/koreader:
+        //  - Any other /api/** path (e.g. /api/v1/users/auth, /api/users/auth)
+        //    hits jwtApiSecurityChain (expects JWT, not x-auth-*), so
+        //    AuthenticationCheckFilter returns a deceptive 401 Unauthorized.
+        //  - Non-API GET paths (including "/" and "/users/auth") serve the
+        //    Angular SPA index.html containing <title>Grimmory</title>.
         if (!path.startsWith(GrimmoryContract.ROUTE_PREFIX)) {
+            if (path == "/api" || path.startsWith("/api/")) {
+                return json(
+                    401,
+                    """{"timestamp":"2026-01-01T00:00:00Z","status":401,"error":"Unauthorized","path":"$path"}"""
+                )
+            }
+            if (request.method == "GET") {
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/html;charset=UTF-8")
+                    .setBody("<!doctype html><html><head><title>${GrimmoryContract.HTML_TITLE}</title></head><body></body></html>")
+            }
             return json(404, """{"message":"Not Found"}""")
         }
         val route = path.removePrefix(GrimmoryContract.ROUTE_PREFIX)

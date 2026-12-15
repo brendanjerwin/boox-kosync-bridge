@@ -31,6 +31,7 @@ import com.booxkosync.bridge.data.ConfigStore
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.AuthTestResult
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
+import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.OnyxBookSyncWriter
 import com.booxkosync.bridge.onyx.OnyxMetadataStore
@@ -256,7 +257,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveAndRestartProxy() {
-        val url = edtUpstreamUrl.text.toString().trim()
+        val rawUrl = edtUpstreamUrl.text.toString().trim()
         val username = edtUsername.text.toString().trim()
         val password = edtSyncPassword.text.toString()
         val port = edtListenPort.text.toString().trim().toIntOrNull()
@@ -266,38 +267,63 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+        if (rawUrl.isNotEmpty() && !rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
             showConfigFeedback("Upstream URL must start with https:// or http://")
             return
         }
 
-        configStore.saveSettings(
-            upstreamUrl = url,
-            username = username,
-            newPlaintextPassword = password.ifEmpty { null },
-            listenPort = port
-        )
+        val normalizedUrl = KosyncProtocol.normalizeBaseUrl(rawUrl)
+        btnSaveConfig.isEnabled = false
+        showConfigFeedback("Resolving endpoint and saving configuration…")
 
-        // Never leave plaintext password lingering in the input field once hashed
-        edtSyncPassword.setText("")
-        edtSyncPassword.hint = if (configStore.getConfig().hasAuthKey) {
-            "Saved (MD5 stored — leave blank to keep)"
-        } else {
-            "Enter KOReader-sync password"
-        }
-
-        KosyncProxyService.restart(this)
-
+        val appCtx = applicationContext
         ioExecutor.execute {
-            val queued = runCatching { SqlitePendingUpdateStore(this).use { it.count() } }.getOrDefault(0)
-            if (queued > 0 && url.isNotEmpty()) {
-                UpstreamFlushWorker.enqueue(this, ExistingWorkPolicy.REPLACE)
+            val resolvedUrl = if (normalizedUrl.isNotEmpty()) {
+                OkHttpUpstreamForwarder.discoverKosyncEndpoint(normalizedUrl) ?: normalizedUrl
+            } else {
+                ""
+            }
+
+            configStore.saveSettings(
+                upstreamUrl = resolvedUrl,
+                username = username,
+                newPlaintextPassword = password.ifEmpty { null },
+                listenPort = port
+            )
+
+            KosyncProxyService.restart(appCtx)
+
+            val queued = runCatching { SqlitePendingUpdateStore(appCtx).use { it.count() } }.getOrDefault(0)
+            if (queued > 0 && resolvedUrl.isNotEmpty()) {
+                UpstreamFlushWorker.enqueue(appCtx, ExistingWorkPolicy.REPLACE)
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnSaveConfig.isEnabled = true
+
+                if (resolvedUrl != rawUrl) {
+                    edtUpstreamUrl.setText(resolvedUrl)
+                }
+
+                // Never leave plaintext password lingering in the input field once hashed
+                edtSyncPassword.setText("")
+                edtSyncPassword.hint = if (configStore.getConfig().hasAuthKey) {
+                    "Saved (MD5 stored — leave blank to keep)"
+                } else {
+                    "Enter KOReader-sync password"
+                }
+
+                val resolvedNote = if (resolvedUrl.isNotEmpty() && resolvedUrl != rawUrl.trimEnd('/')) {
+                    " (resolved KOSync URL to $resolvedUrl)"
+                } else {
+                    ""
+                }
+                val httpWarn = if (resolvedUrl.startsWith("http://")) " (Note: cleartext HTTP)" else ""
+                showConfigFeedback("Saved$resolvedNote and restarted proxy on 127.0.0.1:$port$httpWarn")
+                refreshProxyCard()
             }
         }
-
-        val httpWarn = if (url.startsWith("http://")) " (Note: cleartext HTTP)" else ""
-        showConfigFeedback("Saved and restarted proxy on 127.0.0.1:$port$httpWarn")
-        refreshProxyCard()
     }
 
     private fun testUpstreamConnection() {
@@ -325,10 +351,25 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             val result = OkHttpUpstreamForwarder.verifyCredentials(url, username, authKey)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 btnTestUpstream.isEnabled = true
                 when (result) {
-                    is AuthTestResult.Success -> showConfigFeedback("OK: ${result.detail}")
-                    is AuthTestResult.Failure -> showConfigFeedback("Failed: ${result.message}")
+                    is AuthTestResult.Success -> {
+                        val resolved = result.resolvedBaseUrl
+                        if (resolved != null) {
+                            edtUpstreamUrl.setText(resolved)
+                            showConfigFeedback("OK: ${result.detail}. URL updated above — tap Save & Restart to apply.")
+                        } else {
+                            showConfigFeedback("OK: ${result.detail}")
+                        }
+                    }
+                    is AuthTestResult.Failure -> {
+                        val suggested = result.suggestedBaseUrl
+                        if (suggested != null) {
+                            edtUpstreamUrl.setText(suggested)
+                        }
+                        showConfigFeedback("Failed: ${result.message}")
+                    }
                 }
             }
         }

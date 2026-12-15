@@ -120,3 +120,18 @@ dependencies {
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
 }
+
+// Opt-in live verification harness against a self-hosted Grimmory instance.
+// Never wired into check/testDebugUnitTest; invoke explicitly via:
+//   ./gradlew :app:runLiveGrimmoryHarness
+tasks.register<JavaExec>("runLiveGrimmoryHarness") {
+    group = "verification"
+    description = "Runs LiveGrimmoryHarness against a live Grimmory instance using local env files."
+    dependsOn("compileDebugUnitTestKotlin")
+    mainClass.set("com.booxkosync.bridge.live.LiveGrimmoryHarness")
+    classpath = files(
+        layout.buildDirectory.dir("tmp/kotlin-classes/debugUnitTest"),
+        layout.buildDirectory.dir("tmp/kotlin-classes/debug"),
+        configurations.getByName("debugUnitTestRuntimeClasspath")
+    )
+}

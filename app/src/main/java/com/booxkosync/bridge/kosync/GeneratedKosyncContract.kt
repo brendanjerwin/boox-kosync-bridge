@@ -18,6 +18,10 @@ package com.booxkosync.bridge.kosync
 
 object GeneratedKosyncContract {
     const val ROUTE_PREFIX = "/api/koreader"
+    const val BOOKORBIT_ROUTE_PREFIX = "/api/v1/koreader"
+    const val GRIMMORY_HTML_TITLE = "Grimmory"
+    const val BOOKORBIT_HTML_TITLE = "BookOrbit"
+
     const val AUTH_PATH = "/users/auth"
     const val CREATE_PATH = "/users/create"
     const val PROGRESS_PUT_PATH = "/syncs/progress"
