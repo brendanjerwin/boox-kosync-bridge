@@ -46,6 +46,8 @@ class KosyncProxyService : Service() {
     @Volatile
     private var server: LoopbackProxyServer? = null
 
+    private val lastNotifiedState = AtomicReference<Pair<Int, Int>?>(null)
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
@@ -67,7 +69,7 @@ class KosyncProxyService : Service() {
             forwarder = forwarder,
             retryScheduler = retryScheduler,
             baselineStore = queueStore,
-            onQueueChanged = { updateNotification() }
+            onQueueChanged = { queuedCount -> updateNotificationIfChanged(queuedCount) }
         )
     }
 
@@ -91,18 +93,19 @@ class KosyncProxyService : Service() {
         val targetPort = config.listenPort
 
         // Must enter foreground immediately to satisfy Android foreground service contract.
-        enterForeground(buildNotification(targetPort.value, queueStore.count()))
+        val initialQueued = queueStore.count()
+        enterForeground(targetPort.value, initialQueued)
         activeInstance = this
 
         if (action == ACTION_REFRESH_NOTIFICATION) {
             if (server?.isRunning == true) {
-                updateNotification()
+                updateNotificationIfChanged(initialQueued)
                 return START_STICKY
             }
         }
 
         if (server?.isRunning == true && activePort.get() == targetPort.value && action != ACTION_RESTART) {
-            updateNotification()
+            updateNotificationIfChanged(initialQueued)
             return START_STICKY
         }
 
@@ -146,8 +149,11 @@ class KosyncProxyService : Service() {
             isRunning.set(true)
             activePort.set(boundPort)
             configStore.setProxyEnabled(true)
-            runCatching { queueStore.count() }.getOrNull()?.let { configStore.updateQueuedCount(it) }
-            updateNotification()
+            val initialQueued = runCatching { queueStore.count() }.getOrNull()
+            if (initialQueued != null) {
+                configStore.updateQueuedCount(initialQueued)
+            }
+            updateNotificationIfChanged(initialQueued)
             broadcastStateChanged()
             Log.i(TAG, "Boox KOSync proxy listening on 127.0.0.1:$boundPort")
         } catch (e: Exception) {
@@ -167,10 +173,14 @@ class KosyncProxyService : Service() {
         existing?.stop()
         isRunning.set(false)
         activePort.set(null)
-        broadcastStateChanged()
+        if (existing != null) {
+            lastNotifiedState.set(null)
+            broadcastStateChanged()
+        }
     }
 
-    private fun enterForeground(notification: Notification) {
+    private fun enterForeground(port: Int, queuedCount: Int) {
+        val notification = buildNotification(port, queuedCount)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -180,13 +190,21 @@ class KosyncProxyService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        lastNotifiedState.set(port to queuedCount)
     }
 
-    private fun updateNotification() {
+    internal fun updateNotificationIfChanged(knownQueuedCount: Int? = null) {
         val port = activePort.get() ?: return
-        val queued = runCatching { queueStore.count() }.getOrNull() ?: configStore.getStatus().queuedCount
-        val nm = getSystemService(NotificationManager::class.java)
-        nm?.notify(NOTIFICATION_ID, buildNotification(port, queued))
+        val queued = knownQueuedCount
+            ?: runCatching { queueStore.count() }.getOrNull()
+            ?: configStore.getStatus().queuedCount
+        val nextState = port to queued
+        if (lastNotifiedState.get() == nextState) {
+            return
+        }
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIFICATION_ID, buildNotification(port, queued))
+        lastNotifiedState.set(nextState)
     }
 
     private fun buildNotification(port: Int, queuedCount: Int): Notification {
@@ -286,7 +304,7 @@ class KosyncProxyService : Service() {
             // Update notification directly on the active service instance to avoid
             // background startService() restrictions when invoked from WorkManager.
             activeInstance?.let { svc ->
-                runCatching { svc.updateNotification() }
+                runCatching { svc.updateNotificationIfChanged() }
                 return
             }
             val intent = Intent(context.applicationContext, KosyncProxyService::class.java).apply {

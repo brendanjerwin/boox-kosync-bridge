@@ -379,7 +379,7 @@ class OkHttpUpstreamForwarder(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(2, 10, TimeUnit.SECONDS))
             .build()
 
         internal fun shutdownClient(client: OkHttpClient) {

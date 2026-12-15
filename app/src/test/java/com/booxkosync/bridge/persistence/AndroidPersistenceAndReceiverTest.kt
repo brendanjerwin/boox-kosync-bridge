@@ -1,5 +1,6 @@
 package com.booxkosync.bridge.persistence
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
@@ -23,6 +24,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -288,5 +290,49 @@ class AndroidPersistenceAndReceiverTest {
             assertEquals(rawBody, reopened.findLatestForDocument(docHash)!!.requestBody)
         }
         ctx.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun proxyServiceDeduplicatesUnchangedNotificationsAndUpdatesWhenQueueCountChanges() {
+        val app = RuntimeEnvironment.getApplication()
+        val nm = app.getSystemService(NotificationManager::class.java)!!
+        val shadowNm = shadowOf(nm)
+
+        val controller = Robolectric.buildService(KosyncProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            KosyncProxyService.activePort.set(8080)
+            nm.cancelAll()
+
+            // First notification posts once
+            service.updateNotificationIfChanged(0)
+            assertEquals(1, shadowNm.size())
+            val firstText = shadowOf(shadowNm.allNotifications.first()).contentText.toString()
+            assertTrue(firstText.contains("8080"))
+
+            // Subsequent calls with identical (port=8080, queued=0) are skipped (no NotificationManager.notify IPC)
+            nm.cancelAll()
+            service.updateNotificationIfChanged(0)
+            service.updateNotificationIfChanged(0)
+            assertEquals("unchanged (port, queuedCount) must not re-notify", 0, shadowNm.size())
+
+            // Queue count transitions 0 -> 2 -> notifies with queued count
+            service.updateNotificationIfChanged(2)
+            assertEquals(1, shadowNm.size())
+            val queuedText = shadowOf(shadowNm.allNotifications.first()).contentText.toString()
+            assertTrue(queuedText.contains("2"))
+
+            // Identical queued count 2 -> skipped
+            nm.cancelAll()
+            service.updateNotificationIfChanged(2)
+            assertEquals(0, shadowNm.size())
+
+            // Drains back 2 -> 0 -> notifies cleanly
+            service.updateNotificationIfChanged(0)
+            assertEquals(1, shadowNm.size())
+        } finally {
+            KosyncProxyService.activePort.set(null)
+            controller.destroy()
+        }
     }
 }

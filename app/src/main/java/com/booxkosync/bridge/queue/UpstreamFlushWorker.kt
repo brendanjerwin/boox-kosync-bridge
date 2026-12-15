@@ -85,11 +85,13 @@ class UpstreamFlushWorker(
 
             val request = OneTimeWorkRequestBuilder<UpstreamFlushWorker>()
                 .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, INITIAL_BACKOFF_MINUTES, TimeUnit.MINUTES)
                 .build()
 
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, policy, request)
         }
+
+        private const val INITIAL_BACKOFF_MINUTES = 2L
     }
 }

@@ -60,7 +60,7 @@ class KosyncProxyEngine(
     private val forwarder: UpstreamForwarder,
     private val retryScheduler: RetryScheduler,
     private val baselineStore: ProgressBaselineStore,
-    private val onQueueChanged: () -> Unit = {},
+    private val onQueueChanged: (Int) -> Unit = {},
     private val clock: () -> EpochMillis = { EpochMillis.now() },
     private val flushLock: ReentrantLock = UpstreamQueueFlusher.SHARED_FLUSH_LOCK
 ) {
@@ -215,7 +215,8 @@ class KosyncProxyEngine(
                         // Piggyback drain of previously queued offline updates (non-blocking if
                         // WorkManager is already actively draining the queue).
                         var piggybackError: String? = null
-                        if (queueStore.count() > 0) {
+                        var remaining = queueStore.count()
+                        if (remaining > 0) {
                             when (val flushOutcome = UpstreamQueueFlusher(
                                 configProvider = configProvider,
                                 statusRecorder = statusRecorder,
@@ -235,15 +236,15 @@ class KosyncProxyEngine(
                                 is FlushOutcome.AllFlushed,
                                 is FlushOutcome.AlreadyInProgress -> Unit
                             }
+                            remaining = queueStore.count()
                         }
-                        val remaining = queueStore.count()
                         val summary = "$pctLabel • $bookLabel (Upstream OK; $onyxNote)"
                         if (piggybackError != null) {
                             statusRecorder.recordQueued(now, summary, remaining, piggybackError)
                         } else {
                             statusRecorder.recordForwarded(now, summary, remaining)
                         }
-                        onQueueChanged()
+                        onQueueChanged(remaining)
                         LocalHttpResponse.fromUpstream(outcome)
                     }
 
@@ -386,7 +387,7 @@ class KosyncProxyEngine(
         )
         retryScheduler.scheduleRetry()
         statusRecorder.recordQueued(now, summary, queuedCount, error)
-        onQueueChanged()
+        onQueueChanged(queuedCount)
 
         val ackBody = if (document != null) {
             KosyncProtocol.formatPutAck(document, now.toSeconds())

@@ -197,16 +197,19 @@ class OnyxBookSyncWriter(
         hasStorageAccess = { hasAllFilesAccess(context) }
     )
 
+    private val unindexedMisses = LinkedHashMap<BookHash, EpochMillis>()
+
     @Synchronized
     override fun applyProgress(
         payload: KosyncProtocol.ProgressPayload,
         protectNewerLocal: Boolean
     ): OnyxWriteResult {
+        val now = clock()
         // For live local PUTs (protectNewerLocal == false), the event time is now if the
         // client omitted timestamp. For remote GETs (protectNewerLocal == true), never
         // fabricate a wall-clock timestamp if upstream omitted timestamp.
         val effectiveLastAccess: EpochMillis? = payload.timestamp?.toMillis()
-            ?: if (!protectNewerLocal) clock() else null
+            ?: if (!protectNewerLocal) now else null
         val mapping = KosyncProtocol.mapPercentageToOnyx(
             percentage = payload.percentage,
             lastAccess = effectiveLastAccess
@@ -223,12 +226,21 @@ class OnyxBookSyncWriter(
                 if (validated.binaryMd5 == docHash || validated.filenameMd5 == docHash) {
                     val existing = metadataStore.queryBookByPath(validated.path)
                     if (existing != null) {
+                        unindexedMisses.remove(docHash)
                         return writeIfNeeded(existing, mapping, payload, protectNewerLocal)
                     }
                 }
             } else {
                 hashCache.deleteByPath(cachedHit.path)
             }
+        }
+
+        // 1b. Negative-lookup fast path: avoid re-scanning the entire Onyx library on every
+        //     page turn for a book that Onyx has not indexed. Re-checks automatically after
+        //     UNINDEXED_RECHECK_INTERVAL_MS (e.g. after user runs Onyx Library -> Rescan).
+        val lastMissAt = unindexedMisses[docHash]
+        if (lastMissAt != null && now.isWithin(lastMissAt, UNINDEXED_RECHECK_INTERVAL_MS)) {
+            return OnyxWriteResult.NotFoundInOnyx(docHash)
         }
 
         // 2. Cache miss: query Onyx Metadata and hash any uncached/modified indexed files.
@@ -273,7 +285,12 @@ class OnyxBookSyncWriter(
                 null
             }
 
-            if (binaryHash != null || existingCache == null) {
+            val cacheEntryMatches = existingCache != null &&
+                existingCache.fileSize == fileSize &&
+                existingCache.lastModified == lastMod &&
+                existingCache.binaryMd5 == binaryHash &&
+                existingCache.filenameMd5 == filenameHash
+            if (!cacheEntryMatches && (binaryHash != null || existingCache == null)) {
                 hashCache.upsert(
                     CachedBookHash(
                         path = book.nativeAbsolutePath,
@@ -306,10 +323,21 @@ class OnyxBookSyncWriter(
                     "Unable to read $readErrors indexed book file(s) — check All Files Access permission"
                 )
             }
+            recordUnindexedMiss(docHash, now)
             return OnyxWriteResult.NotFoundInOnyx(docHash)
         }
 
+        unindexedMisses.remove(docHash)
         return writeIfNeeded(target, mapping, payload, protectNewerLocal)
+    }
+
+    private fun recordUnindexedMiss(docHash: BookHash, now: EpochMillis) {
+        unindexedMisses.remove(docHash)
+        unindexedMisses[docHash] = now
+        if (unindexedMisses.size > MAX_NEGATIVE_CACHE_ENTRIES) {
+            val eldest = unindexedMisses.entries.iterator().next().key
+            unindexedMisses.remove(eldest)
+        }
     }
 
     private fun refreshEntryIfStale(file: File, cached: CachedBookHash): CachedBookHash {
@@ -385,7 +413,9 @@ class OnyxBookSyncWriter(
 
     companion object {
         private const val TAG = "OnyxBookSyncWriter"
-        private const val TIMESTAMP_DEDUPE_TOLERANCE_MS = 1_000L
+        internal const val TIMESTAMP_DEDUPE_TOLERANCE_MS = 10 * 60 * 1_000L
+        internal const val UNINDEXED_RECHECK_INTERVAL_MS = 5 * 60 * 1_000L
+        private const val MAX_NEGATIVE_CACHE_ENTRIES = 64
 
         fun hasAllFilesAccess(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
