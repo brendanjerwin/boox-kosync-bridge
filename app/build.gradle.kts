@@ -7,6 +7,16 @@ val tagVersionName = System.getenv("GITHUB_REF_NAME")
     ?.takeIf { Regex("""^v\d+\.\d+\.\d+.*""").matches(it) }
     ?.removePrefix("v")
 
+val computedVersionName = tagVersionName ?: "0.1.0"
+val computedVersionCode = Regex("""^(\d+)\.(\d+)\.(\d+)""")
+    .find(computedVersionName)
+    ?.let { m ->
+        val major = m.groupValues[1].toInt()
+        val minor = m.groupValues[2].toInt()
+        val patch = m.groupValues[3].toInt()
+        major * 10_000 + minor * 100 + patch
+    } ?: 100
+
 val keystoreFilePath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
 val keystorePasswordEnv = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
 val keyAliasEnv = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
@@ -25,8 +35,8 @@ android {
         applicationId = "com.booxkosync.bridge"
         minSdk = 26
         targetSdk = 33
-        versionCode = 1
-        versionName = tagVersionName ?: "0.1.0"
+        versionCode = computedVersionCode
+        versionName = computedVersionName
     }
 
     signingConfigs {

@@ -79,7 +79,8 @@ object HttpWireCodec {
             throw IOException("Malformed HTTP request line: $requestLine")
         }
         val method = parts[0].trim().uppercase()
-        val target = parts[1].trim()
+        val rawTarget = parts[1].trim()
+        val target = normalizeRequestTarget(rawTarget)
         val version = if (parts.size >= 3) parts[2].trim() else "HTTP/1.1"
 
         val headers = LinkedHashMap<String, String>()
@@ -167,6 +168,17 @@ object HttpWireCodec {
             output.write(response.body)
         }
         output.flush()
+    }
+
+    private fun normalizeRequestTarget(rawTarget: String): String {
+        if (rawTarget.startsWith("http://", ignoreCase = true) ||
+            rawTarget.startsWith("https://", ignoreCase = true)
+        ) {
+            val schemeEnd = rawTarget.indexOf("://") + 3
+            val pathStart = rawTarget.indexOf('/', schemeEnd)
+            return if (pathStart >= 0) rawTarget.substring(pathStart) else "/"
+        }
+        return rawTarget
     }
 
     private fun readFixedLength(input: InputStream, length: Int): ByteArray {

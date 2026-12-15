@@ -79,10 +79,16 @@ class KosyncProxyService : Service() {
         }
 
         val config = configStore.getConfig()
+        if (intent == null && !config.proxyEnabled) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val targetPort = config.listenPort
 
         // Must enter foreground immediately to satisfy Android foreground service contract.
         enterForeground(buildNotification(targetPort, queueStore.count()))
+        activeInstance = this
 
         if (action == ACTION_REFRESH_NOTIFICATION) {
             if (server?.isRunning == true) {
@@ -102,6 +108,9 @@ class KosyncProxyService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         stopServer()
         runCatching { queueStore.close() }
         runCatching { hashCacheDb.close() }
@@ -235,6 +244,9 @@ class KosyncProxyService : Service() {
         val isRunning = AtomicBoolean(false)
         val activePort = AtomicInteger(-1)
 
+        @Volatile
+        private var activeInstance: KosyncProxyService? = null
+
         fun start(context: Context) {
             val intent = Intent(context.applicationContext, KosyncProxyService::class.java).apply {
                 action = ACTION_START
@@ -262,6 +274,12 @@ class KosyncProxyService : Service() {
 
         fun notifyQueueCountChanged(context: Context) {
             if (!isRunning.get()) return
+            // Update notification directly on the active service instance to avoid
+            // background startService() restrictions when invoked from WorkManager.
+            activeInstance?.let { svc ->
+                runCatching { svc.updateNotification() }
+                return
+            }
             val intent = Intent(context.applicationContext, KosyncProxyService::class.java).apply {
                 action = ACTION_REFRESH_NOTIFICATION
             }

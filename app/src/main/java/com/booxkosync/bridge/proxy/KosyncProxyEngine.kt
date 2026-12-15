@@ -9,6 +9,7 @@ import com.booxkosync.bridge.kosync.UpstreamOutcome
 import com.booxkosync.bridge.kosync.UpstreamRequest
 import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
+import com.booxkosync.bridge.queue.FlushOutcome
 import com.booxkosync.bridge.queue.RetryScheduler
 import com.booxkosync.bridge.queue.UpdateQueueStore
 import com.booxkosync.bridge.queue.UpstreamQueueFlusher
@@ -103,21 +104,32 @@ class KosyncProxyEngine(
                             queueStore.removeByDocument(payload.document, authUser)
                         }
                         // Piggyback drain of any previously queued offline updates on this same wake
+                        var piggybackError: String? = null
                         if (queueStore.count() > 0) {
-                            UpstreamQueueFlusher(
+                            when (val flushOutcome = UpstreamQueueFlusher(
                                 configProvider = configProvider,
                                 statusRecorder = statusRecorder,
                                 queueStore = queueStore,
                                 forwarder = forwarder,
                                 clockMs = clockMs
-                            ).flushAll()
+                            ).flushAll()) {
+                                is FlushOutcome.RetryableFailure -> {
+                                    piggybackError = flushOutcome.error
+                                    retryScheduler.scheduleRetry()
+                                }
+                                is FlushOutcome.NonRetryableFailure -> {
+                                    piggybackError = flushOutcome.error
+                                }
+                                is FlushOutcome.AllFlushed -> Unit
+                            }
                         }
                         val remaining = queueStore.count()
-                        statusRecorder.recordForwarded(
-                            timestampMs = nowMs,
-                            summary = "$pctLabel • $bookLabel (Upstream OK; $onyxNote)",
-                            queuedCount = remaining
-                        )
+                        val summary = "$pctLabel • $bookLabel (Upstream OK; $onyxNote)"
+                        if (piggybackError != null) {
+                            statusRecorder.recordQueued(nowMs, summary, remaining, piggybackError)
+                        } else {
+                            statusRecorder.recordForwarded(nowMs, summary, remaining)
+                        }
                         onQueueChanged()
                         LocalHttpResponse.fromUpstream(outcome)
                     }

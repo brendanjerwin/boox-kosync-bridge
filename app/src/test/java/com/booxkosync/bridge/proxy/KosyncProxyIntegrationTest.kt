@@ -317,4 +317,86 @@ class KosyncProxyIntegrationTest {
         val recorded = upstream.takeRequest()
         assertEquals(payload, recorded.body.readUtf8())
     }
+
+    @Test
+    fun livePutDropsStaleQueuedSameDocAndPiggybackFlushesOtherQueuedBooks() {
+        // Seed queue with stale progress for docA (20%) and pending offline progress for docB (35%)
+        queueStore.enqueueOrReplace(
+            document = "doca",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"doca","percentage":0.20}""",
+            authUser = "reader-user",
+            authKey = "5ebe2294ecd0e0f08eab7690d2a6ee69",
+            acceptHeader = "application/vnd.koreader.v1+json",
+            contentType = "application/json",
+            percentage = 0.20,
+            createdAtMs = 1000L,
+            initialError = "offline"
+        )
+        queueStore.enqueueOrReplace(
+            document = "docb",
+            requestPath = "/syncs/progress",
+            requestBody = """{"document":"docb","percentage":0.35}""",
+            authUser = "reader-user",
+            authKey = "5ebe2294ecd0e0f08eab7690d2a6ee69",
+            acceptHeader = "application/vnd.koreader.v1+json",
+            contentType = "application/json",
+            percentage = 0.35,
+            createdAtMs = 2000L,
+            initialError = "offline"
+        )
+        assertEquals(2, queueStore.count())
+
+        // Upstream accepts live PUT for docA (50%), then piggyback flush for docB (35%)
+        upstream.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"doca","timestamp":3}"""))
+        upstream.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"docb","timestamp":4}"""))
+
+        val liveReq = Request.Builder()
+            .url("http://127.0.0.1:${proxyServer.actualPort}/syncs/progress")
+            .header("Accept", "application/vnd.koreader.v1+json")
+            .header("x-auth-user", "reader-user")
+            .header("x-auth-key", "5ebe2294ecd0e0f08eab7690d2a6ee69")
+            .put("""{"document":"doca","percentage":0.50}""".toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(liveReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+
+        // Queue completely drained; only 2 upstream requests sent (docA 50% and docB 35%, NOT stale docA 20%)
+        assertEquals(0, queueStore.count())
+        assertEquals(2, upstream.requestCount)
+        assertEquals("""{"document":"doca","percentage":0.50}""", upstream.takeRequest().body.readUtf8())
+        assertEquals("""{"document":"docb","percentage":0.35}""", upstream.takeRequest().body.readUtf8())
+    }
+
+    @Test
+    fun getUsersAuthForwardsHeadersUnchanged() {
+        upstream.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"authorized":"OK"}""")
+        )
+
+        val authReq = Request.Builder()
+            .url("http://127.0.0.1:${proxyServer.actualPort}/users/auth")
+            .header("Accept", "application/vnd.koreader.v1+json")
+            .header("x-auth-user", "reader-user")
+            .header("x-auth-key", "5ebe2294ecd0e0f08eab7690d2a6ee69")
+            .get()
+            .build()
+
+        httpClient.newCall(authReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("""{"authorized":"OK"}""", resp.body!!.string())
+        }
+
+        val recorded = upstream.takeRequest()
+        assertEquals("GET", recorded.method)
+        assertEquals("/api/koreader/users/auth", recorded.path)
+        assertEquals("reader-user", recorded.getHeader("x-auth-user"))
+        assertEquals("5ebe2294ecd0e0f08eab7690d2a6ee69", recorded.getHeader("x-auth-key"))
+        assertEquals("application/vnd.koreader.v1+json", recorded.getHeader("Accept"))
+    }
 }
