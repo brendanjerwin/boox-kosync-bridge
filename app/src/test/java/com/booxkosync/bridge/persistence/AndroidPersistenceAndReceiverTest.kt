@@ -30,7 +30,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Real Android SQLite, SharedPreferences, and BroadcastReceiver tests powered by
- * Robolectric (API 33 — matching Boox Go 7 targetSdk).
+ * Robolectric (API 33 — matching Android 13 targetSdk).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -263,7 +263,7 @@ class AndroidPersistenceAndReceiverTest {
         val ctx = appContext()
         ctx.deleteDatabase(dbName)
         val docHash = hash("abcdef0123456789abcdef0123456789")
-        val rawBody = """{"document":"abcdef0123456789abcdef0123456789","progress":"/body/DocFragment[7]/body/p[3]/text().0","percentage":0.725,"device":"Boox Go 7","device_id":"kobalt-boox","metadata":{"filename":"Books/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"unknown_nested":{"arr":[1,2.50,null],"flag":false,"slash":"a/b/c"}}"""
+        val rawBody = """{"document":"abcdef0123456789abcdef0123456789","progress":"/body/DocFragment[7]/body/p[3]/text().0","percentage":0.725,"device":"Boox Reader","device_id":"kobalt-boox","metadata":{"filename":"Books/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"unknown_nested":{"arr":[1,2.50,null],"flag":false,"slash":"a/b/c"}}"""
 
         SqlitePendingUpdateStore(ctx, dbName).use { store ->
             assertEquals(

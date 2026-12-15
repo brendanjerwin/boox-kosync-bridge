@@ -88,7 +88,7 @@ in four layers:**
    traffic.
 4. **Reverse-boundary isolation + loopback invariant.** `handleLocalAuth`
    and `handleLocalCreate` do not access `configProvider` at all, so an
-   unauthenticated local caller can never extract the owner's configured
+   unauthenticated local caller can never extract the user's configured
    upstream username. `LoopbackProxyServer` hardcodes `127.0.0.1` with no
    bind-address parameter, documents the accept-any security dependency,
    and is pinned by `listenerBindsStrictlyToLoopback127001`.
@@ -144,7 +144,7 @@ was inspected directly:
 Because v0.1.0's request construction matched Grimmory's verified contract,
 the 401 was Grimmory rejecting the saved `(username, passwordMD5)` pair
 inside `KoreaderAuthFilter` → `AuthenticationCheckFilter`. Which element
-of the pair mismatched cannot be determined without the owner's
+of the pair mismatched cannot be determined without inspecting the live
 credentials, and this postmortem does not speculate or claim user error
 (candidates include the separate KOReader-sync password vs. account
 password, or username formatting as saved in Grimmory vs. the Bridge).
@@ -346,7 +346,7 @@ what v0.1.0 had hidden:
 > `401 Unauthorized on api/v1/users/auth`
 
 **Root cause (verified by raw curl + Grimmory source).**
-1. Raw `curl` against the live Grimmory instance with the owner's
+1. Raw `curl` against a live self-hosted Grimmory instance with valid
    `[KOSYNC_CREDS]` (`x-auth-user` + `x-auth-key = MD5(password)`) proved
    the credential pair was valid:
    - `GET <grimmory>/api/koreader/users/auth` → **HTTP 200** `{"username":"..."}`
@@ -429,13 +429,12 @@ compatibility):**
 
 ### Part A — Genericity ruling: removing server-brand URL discovery
 
-**Design ruling.** Confirming that the on-device Boox
-configuration had carried a wrong base URL (`/api/kosync`) and accepted that
-as a configuration mistake. He explicitly reversed the brand-coupled URL
-rewriting added in v0.1.2:
+**Design ruling.** Confirming that the on-device configuration had carried a
+wrong base URL (`/api/kosync`) showed that brand-specific URL rewriting was
+the wrong layer of abstraction — the Bridge must stay strictly generic:
 
-> *"I don't want this app to have Grimmory specific URL editing. That needs
-> to be generic."*
+> *"This app should not have server-specific URL editing; URL handling needs
+> to stay generic."*
 
 **What was removed and why:**
 - **Production brand constants (`tools/generate_contract.py` → `GeneratedKosyncContract.kt`):**
@@ -627,17 +626,17 @@ Every path a progress payload traverses in the Bridge was audited:
 | Baseline-guard drop path (`KosyncProxyEngine` + `UpstreamQueueFlusher`) | `parseProgressPayload` ignores unknown keys cleanly; `< baseline` drops without forwarding/queueing; `>= baseline` (incl. equal percentage when user turns on `send_metadata`) forwards verbatim. | **Verified clean** (pinned in unit & live tests) |
 | **Queued GET fallback (`KosyncProtocol.enrichQueuedPayloadForGet`)** | **Previously re-serialized via `JSONObject(rawPutBody).toString()` unconditionally** — even when `timestamp` already existed, and re-serializing all existing fields when adding `timestamp` (reordering keys, escaping `/` → `\/` on Android `org.json`, normalizing float formatting like `0.50` → `0.5`). | **Fixed structurally:** returns `rawPutBody` **verbatim** if non-null `timestamp` is present; when `timestamp` is absent on a standard JSON object, validates JSON structure and splices `,"timestamp":<epoch>` directly before the closing `}` so all existing bytes (`metadata`, arbitrary unknown fields, key order, numeric formatting, unescaped `/`, non-ASCII UTF-8) survive **byte-for-byte**; falls back to `JSONObject.put` only when an explicit `"timestamp": null` must be replaced in-place. |
 
-### 3. Live verification against real Grimmory (non-destructive, both credential sets)
+### 3. Live verification against a self-hosted Grimmory instance (non-destructive, both credential sets)
 
-Executed `./gradlew :app:runLiveGrimmoryHarness` against the live Grimmory
-instance on an indexed library book, keeping
-`[KOSYNC_CREDS]` (`/api/koreader/**` only) and `[GRIMMORY_ACCOUNT_CREDS]`
-(`/api/v1/**` native REST read-back only) strictly separated and tapping the
+Executed `./gradlew :app:runLiveGrimmoryHarness` against a self-hosted Grimmory
+instance on an indexed library book, keeping `[KOSYNC_CREDS]`
+(`/api/koreader/**` only) and `[GRIMMORY_ACCOUNT_CREDS]` (`/api/v1/**` native
+REST read-back only) strictly separated via local env files and tapping the
 outbound `OkHttpClient` with a wire interceptor:
 
-1. **Baseline guard with metadata:** after pulling the existing baseline, a `0%` PUT carrying
-   full `metadata` was dropped locally (`X-Boox-KOSync-Dropped: regression`,
-   0 upstream PUTs sent).
+1. **Baseline guard with metadata:** after pulling the existing progress
+   baseline, a `0%` PUT carrying full `metadata` was dropped locally
+   (`X-Boox-KOSync-Dropped: regression`, 0 upstream PUTs sent).
 2. **Direct live metadata PUT (`[KOSYNC_CREDS]`):** pushed full
    `metadata: {filename, title, authors}` + arbitrary unknown object
    `x_bridge_opaque_probe` through `LoopbackProxyServer` → `KosyncProxyEngine` →
@@ -646,22 +645,22 @@ outbound `OkHttpClient` with a wire interceptor:
    - `[KOSYNC_CREDS]` GET read-back confirmed `device='BooxBridge-v015-DirectMeta'`
      persisted, with `hasMetadata=false`, `hasOpaqueProbe=false`.
    - `[GRIMMORY_ACCOUNT_CREDS]` native `GET /api/v1/books/<id>` confirmed
-     `lastReadTime` advanced (timestamp advanced),
-     `nativeTitleUnchanged=true`, and `probeStoredInNativeBook=false`.
+     `lastReadTime` advanced, `nativeTitleUnchanged=true`, and
+     `probeStoredInNativeBook=false`.
 3. **Offline-queued metadata PUT → queued GET fallback → `UpstreamQueueFlusher`
    replay (`[KOSYNC_CREDS]`):** simulated offline queue enqueue of a subset
    `metadata: {filename, title}` + `x_queued_opaque` PUT, proved queued GET
    fallback preserved the raw payload bytes verbatim before the spliced
-   `"timestamp"`, then flushed via `UpstreamQueueFlusher` to real Grimmory.
+   `"timestamp"`, then flushed via `UpstreamQueueFlusher` to Grimmory.
    Outbound replayed wire bytes matched **byte-for-byte** (`HTTP 200`);
    `[KOSYNC_CREDS]` GET confirmed `device='BooxBridge-v015-QueuedMeta'`
    (`hasMetadata=false`, `hasOpaqueProbe=false`), and `[GRIMMORY_ACCOUNT_CREDS]`
-   native read-back confirmed `lastReadTime` advanced again
-   (timestamp advanced again) with `probeStored=false`.
-4. **Proven verbatim restore:** restored the original `device`,
-   `device_id`, `percentage`, and `progress`, then verified exact match
-   via both `[KOSYNC_CREDS]` GET and `[GRIMMORY_ACCOUNT_CREDS]` native read-back
-   (`title='Sample Book'`, zero probe artifacts).
+   native read-back confirmed `lastReadTime` advanced again with
+   `probeStored=false`.
+4. **Proven verbatim restore:** restored the book's exact original `device`,
+   `device_id`, `percentage`, and `progress`, then verified exact match via
+   both `[KOSYNC_CREDS]` GET and `[GRIMMORY_ACCOUNT_CREDS]` native read-back
+   (original native title intact, zero probe artifacts).
 
 **Factual server disposition summary:** Real Grimmory accepts metadata-bearing
 and unknown-field KOSync PUTs cleanly (`HTTP 200`), persists the reading

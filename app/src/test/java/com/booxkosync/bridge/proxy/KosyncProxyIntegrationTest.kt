@@ -317,7 +317,7 @@ class KosyncProxyIntegrationTest {
               "document": "59d481d168cca6267322f150c5f6a2a3",
               "progress": "/body/DocFragment[4]/body/p[2]",
               "percentage": 0.42,
-              "device": "BOOX Go 7 (Kobalt)",
+              "device": "Boox Reader (Kobalt)",
               "device_id": "ABC123"
             }
         """.trimIndent()
@@ -795,7 +795,7 @@ class KosyncProxyIntegrationTest {
         val docHash = "0123456789abcdef0123456789abcdef"
         val bodies = listOf(
             // Full Kobalt/KOReader metadata (all 3 fields) + arbitrary unknown nested/array/scalar fields + '/' + UTF-8
-            """{"document":"$docHash","progress":"/body/DocFragment[3]/body/p[7]/text().0","percentage":0.30,"device":"Boox Go 7","device_id":"kobalt-dev","metadata":{"filename":"Folder/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"x_custom":{"nested":[1,2.50,null],"flag":true},"extra_note":"opaque"}""",
+            """{"document":"$docHash","progress":"/body/DocFragment[3]/body/p[7]/text().0","percentage":0.30,"device":"Boox Reader","device_id":"kobalt-dev","metadata":{"filename":"Folder/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"x_custom":{"nested":[1,2.50,null],"flag":true},"extra_note":"opaque"}""",
             // Subset: filename only
             """{"document":"$docHash","progress":"/body/p[8]","percentage":0.35,"device":"Kobalt","device_id":"kobalt-dev","metadata":{"filename":"Dune.epub"}}""",
             // Subset: title + authors only
@@ -824,7 +824,7 @@ class KosyncProxyIntegrationTest {
     @Test
     fun metadataAndUnknownFieldsSurviveOfflineQueueReplayAndQueuedGetFallbackByteForByte() {
         val docNoTs = "11223344556677889900aabbccddeeff"
-        val bodyNoTs = """{"document":"$docNoTs","progress":"/body/p[42]/text().0","percentage":0.62,"device":"Kobalt","device_id":"boox-1","metadata":{"filename":"Sample Book.epub","title":"Sample Book","authors":"Jane Author"},"custom_meta":{"reader_rev":7,"tags":["cyberpunk","a/b"],"exact":0.50}}"""
+        val bodyNoTs = """{"document":"$docNoTs","progress":"/body/p[42]/text().0","percentage":0.62,"device":"Kobalt","device_id":"boox-1","metadata":{"filename":"Sample Book.epub","title":"Sample Book","authors":"Jane Author"},"custom_meta":{"reader_rev":7,"tags":["fiction","a/b"],"exact":0.50}}"""
 
         val docWithTs = "ffeeddccbbaa00998877665544332211"
         val bodyWithTs = """{"z_order":"first","timestamp":1790001111,"document":"$docWithTs","progress":"/body/p[5]","percentage":0.25,"device":"KOReader","device_id":"kr-1","metadata":{"title":"Snow Crash"},"other_unknown":[true,null,"x/y"]}"""

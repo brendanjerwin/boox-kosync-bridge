@@ -40,19 +40,28 @@ import java.util.concurrent.locks.ReentrantLock
  *
  * Exercises the app's REAL production classes ([KosyncProtocol],
  * [OkHttpUpstreamForwarder], [LoopbackProxyServer], [KosyncProxyEngine])
- * against a live Grimmory server using two strictly separated credential sets:
+ * against a live self-hosted Grimmory server using two strictly separated
+ * credential sets provided via local env files (never committed):
  *
- *  - `[KOSYNC_CREDS]`: KOReader-sync credentials from `$KOSYNC_CREDS_FILE`
- *    (keys `KOSYNC_USER`, `KOSYNC_PASSWORD`), used ONLY on `/api/koreader/...`
- *    via `x-auth-user` / `x-auth-key`.
- *  - `[GRIMMORY_ACCOUNT_CREDS]`: Grimmory account credentials from `$GRIMMORY_ACCOUNT_ENV_FILE`
- *    (keys `GRIMMORY_BASE_URL`, `GRIMMORY_USERNAME`, `GRIMMORY_PASSWORD`), used ONLY on
- *    Grimmory's native REST API (`/api/v1/...`) via JWT Bearer auth to read back
- *    server-side persisted state.
+ *  - `[KOSYNC_CREDS]`: KOReader-sync credentials from the file pointed to by
+ *    env var `KOSYNC_CREDS_FILE` (or direct env vars `KOSYNC_USER`,
+ *    `KOSYNC_PASSWORD`), used ONLY on `/api/koreader/...` via
+ *    `x-auth-user` / `x-auth-key`.
+ *  - `[GRIMMORY_ACCOUNT_CREDS]`: Grimmory account credentials from the file
+ *    pointed to by env var `GRIMMORY_ACCOUNT_ENV_FILE` (or direct env vars
+ *    `GRIMMORY_BASE_URL`, `GRIMMORY_USERNAME`, `GRIMMORY_PASSWORD`), used ONLY
+ *    on Grimmory's native REST API (`/api/v1/...`) via JWT Bearer auth to read
+ *    back server-side persisted state.
  *
  * Security: NEVER prints any password, MD5 auth key, or JWT token.
  */
 object LiveGrimmoryHarness {
+
+    private fun loadEnvMap(fileEnvVar: String): Map<String, String> {
+        val filePath = System.getenv(fileEnvVar)?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: return emptyMap()
+        return parseEnvFile(File(filePath))
+    }
 
     private fun parseEnvFile(file: File): Map<String, String> {
         require(file.exists() && file.isFile) { "Missing env file: ${file.absolutePath}" }
@@ -75,21 +84,26 @@ object LiveGrimmoryHarness {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        val home = System.getProperty("user.home")
-        val kosyncEnv = parseEnvFile(File(System.getenv("KOSYNC_CREDS_FILE") ?: "kosync-creds.env"))
-        val lensEnv = parseEnvFile(File(System.getenv("GRIMMORY_ACCOUNT_ENV_FILE") ?: "grimmory-account.env"))
+        val kosyncEnv = loadEnvMap("KOSYNC_CREDS_FILE")
+        val accountEnv = loadEnvMap("GRIMMORY_ACCOUNT_ENV_FILE")
 
-        val grimmoryRoot = lensEnv["GRIMMORY_BASE_URL"]?.trim()?.trimEnd('/')
-            ?: error("GRIMMORY_BASE_URL missing in $GRIMMORY_ACCOUNT_ENV_FILE")
+        fun requireSetting(map: Map<String, String>, key: String, fileVar: String): String =
+            map[key]?.takeIf { it.isNotBlank() }
+                ?: System.getenv(key)?.takeIf { it.isNotBlank() }
+                ?: error("$key missing (set $fileVar=/path/to/env or export $key)")
+
+        val grimmoryRoot = requireSetting(accountEnv, "GRIMMORY_BASE_URL", "GRIMMORY_ACCOUNT_ENV_FILE")
+            .trim()
+            .trimEnd('/')
         val canonicalKosyncUrl = "$grimmoryRoot${GrimmoryContract.ROUTE_PREFIX}"
         val canonicalBaseUrl = requireNotNull(BaseUrl.parseOrNull(canonicalKosyncUrl))
 
-        val kosyncUser = kosyncEnv["KOSYNC_USER"] ?: error("KOSYNC_USER missing")
-        val kosyncPassword = kosyncEnv["KOSYNC_PASSWORD"] ?: error("KOSYNC_PASSWORD missing")
+        val kosyncUser = requireSetting(kosyncEnv, "KOSYNC_USER", "KOSYNC_CREDS_FILE")
+        val kosyncPassword = requireSetting(kosyncEnv, "KOSYNC_PASSWORD", "KOSYNC_CREDS_FILE")
         val kosyncAuthKey = KosyncAuthKey.fromPlaintextPassword(kosyncPassword)
 
-        val accountUser = lensEnv["GRIMMORY_USERNAME"] ?: error("GRIMMORY_USERNAME missing")
-        val accountPassword = lensEnv["GRIMMORY_PASSWORD"] ?: error("GRIMMORY_PASSWORD missing")
+        val accountUser = requireSetting(accountEnv, "GRIMMORY_USERNAME", "GRIMMORY_ACCOUNT_ENV_FILE")
+        val accountPassword = requireSetting(accountEnv, "GRIMMORY_PASSWORD", "GRIMMORY_ACCOUNT_ENV_FILE")
 
         println("[LIVE] Target Grimmory root: $grimmoryRoot")
         println("[KOSYNC_CREDS] Loaded KOReader-sync user='$kosyncUser' (key=$kosyncAuthKey)")

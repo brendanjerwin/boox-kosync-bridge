@@ -1,143 +1,153 @@
 # Boox KOSync Bridge
 
-A local **KOSync proxy** for Onyx Boox devices. Reader apps (Kobalt,
-KOReader, Readest) are pointed at the Bridge instead of directly at a
-KOSync server. On every sync the Bridge:
+A local **KOSync proxy** for Android-based Onyx Boox e-readers. Point your
+reader app (Kobalt, KOReader, Readest, or any standard KOSync client) at the
+Bridge on `http://127.0.0.1:<port>` instead of directly at your sync server.
+Whenever your reader syncs, the Bridge:
 
-1. **Writes the read percentage/status into the stock Boox library
-   database**, so the Onyx Books library shows honest progress for
-   books read outside NeoReader.
-2. **Forwards the update to the real upstream KOSync server**
-   (store-and-forward: if upstream is unreachable, the update is
-   queued and retried — progress is never dropped).
+1. **Updates the stock Onyx Books library database** with your reading
+   percentage and reading/finished status, so progress for books read outside
+   NeoReader shows up natively in the Boox library.
+2. **Forwards the sync request to your upstream KOSync server** with durable
+   offline store-and-forward queueing (if the server is unreachable, updates
+   queue in SQLite and retry with backoff via WorkManager — progress is never
+   dropped).
 
-The Bridge speaks the standard KOSync protocol only (the KOReader sync
-protocol — deliberately no vendor-native APIs), so it works against
-any KOSync-compatible server, for any user.
+Boox KOSync Bridge speaks the standard KOSync HTTP protocol only (no
+server-specific APIs or URL rewriting), so it works with any standard
+KOSync-compatible server — including `sync.koreader.rocks`, self-hosted
+`koreader-sync-server`, Grimmory, and custom servers.
 
-## Problem
+## Features
 
-Reader apps on Boox sync reading progress to a KOSync server, but the
-stock Onyx Books library never learns it, so its library shows no
-per-book percentage or reading status for anything read outside
-NeoReader.
+- **Event-driven, battery-friendly proxy:** holds a blocking loopback
+  `ServerSocket.accept()` inside a low-priority Foreground Service with zero
+  polling loops, zero idle CPU/radio usage, and zero held wakelocks.
+- **Store-and-forward offline queue:** updates made offline or during upstream
+  outages persist in SQLite and flush automatically on the next sync or via
+  WorkManager exponential backoff.
+- **Forward-only progress baseline guard:** persists a per-document high-water
+  baseline across restarts so a freshly opened reader session at `0%` cannot
+  overwrite newer upstream reading progress.
+- **Opaque raw-body forwarding:** progress payloads — including optional
+  Kobalt/KOReader `metadata` (`filename`, `title`, `authors`) and any custom
+  server fields — pass through byte-for-byte intact on both live and queued
+  paths.
+- **Strict local/upstream credential boundary:** local loopback clients can
+  authenticate with any placeholder credentials (never validated or forwarded
+  upstream); outbound requests carry only the Bridge's configured upstream
+  credentials.
+- **High-contrast e-ink UI:** single-screen monochrome interface with live sync
+  status, queued-update counter, upstream connection test, and Boox setup
+  checklist.
 
-## Design
+## Installation
 
-### Proxy, not poller
+Pre-built signed APKs are published on **GitHub Releases** and can be installed
+and kept up to date with **[Obtainium](https://github.com/ImranR98/Obtainium)**:
 
-Battery efficiency is the point of this design. The Bridge never polls
-the upstream server. It is a lightweight local listener that wakes only
-when a reader app syncs to it.
+1. In Obtainium, add this repository's GitHub URL and install the latest
+   `app-release.apk` asset (or download and sideload it directly from the
+   Releases page).
+2. Open **Boox KOSync Bridge** once and complete the on-screen Boox setup
+   checklist:
+   - **All Files Access:** required on Android 11+ to compute KOReader partial
+     MD5 hashes for local book files so synced hashes match Onyx library rows.
+   - **Unfreeze & Battery Exemption:** Boox firmware freezes newly installed
+     apps by default. Long-press the app icon → **Unfreeze**, disable
+     auto-freeze in Boox App Management, and grant battery-optimization
+     exemption so the loopback listener stays alive across sleeps.
 
-### Listener model (hard requirements)
+## Configuration
 
-- A **Foreground Service** holds a thread blocked on
-  `ServerSocket.accept()`, bound to **loopback (127.0.0.1) only**.
-  Blocking accept is the battery story: zero CPU, zero wakelocks, zero
-  radio while idle (loopback never touches Wi-Fi/cellular); the kernel
-  wakes the thread only when a reader actually connects.
-- **No polling loop anywhere**, including no idle keep-alive.
-- **Survival:** `START_STICKY` restart if killed. The app requests
-  exemption from battery optimization
-  (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), and the configuration
-  screen includes a setup step that walks the user through
-  whitelisting the app in Boox's own battery/freeze settings, since
-  Boox firmware aggressively freezes background apps.
-- **Upstream forwarding** rides on the wake caused by the reader's
-  sync. If upstream is unreachable, updates queue and retry via
-  **WorkManager/JobScheduler with backoff** (OS-batched network
-  windows) — never a held wakelock, never a hand-rolled retry timer.
-- The foreground-service persistent notification is accepted as the
-  cost of staying alive; keep it minimal and low-priority.
+### 1. Configure Boox KOSync Bridge
 
-### Protocol notes
+Open the app and enter your upstream KOSync server details:
 
-- KOSync auth is `x-auth-user` + `x-auth-key` headers, where the key
-  is the lowercase MD5 of the KOReader-sync password.
-- **Credential model (corrected in v0.1.1 — see POSTMORTEM.md):** the
-  proxy holds its OWN configured copy of the upstream credentials and
-  uses only those when forwarding — sync paths cannot pass presented
-  credentials or arbitrary headers through the transport type, and the
-  offline queue stores no credentials at all. Credentials presented by a
-  local client are accepted without validation and are NEVER forwarded:
-  `/users/auth`, `/users/create`, and `/healthcheck` are answered locally
-  with success (never echoing configured upstream credentials), and the
-  proxy exposes a closed 5-endpoint KOSync surface with no generic
-  passthrough. This is safe because the listener binds `127.0.0.1` only,
-  on a single-user device — do not widen the bind address. The KOSync
-  wire constants used by production code and the Grimmory contract test
-  double are deterministically generated from pinned public counterparty
-  sources (Grimmory, KOReader, reference `koreader-sync-server`, and
-  Kobalt) via `tools/generate_contract.py`.
-- KOSync has **no "get all progress" endpoint** — progress is per
-  document hash. The proxy doesn't need one: it sees every update as
-  it flows through.
-- Document identity is KOReader's partial-MD5 document hash; the
-  proxy matches the synced hash to the local book file to write the
-  Boox library row (write path proven by the reference plugin in
-  `./onyx-plugin`, MIT, by Tukks — reference only, not part of this
-  project's tree; see VIABILITY.md for the full evidence trail, which
-  remains valid for the write path and protocol details).
+- **Upstream KOSync server URL:** the full base URL of your KOSync endpoint
+  (for example, `https://sync.koreader.rocks` or
+  `https://books.example.com/api/koreader`).
+- **Username:** your KOSync username.
+- **KOReader-sync password:** the password whose lowercase MD5 hash is sent as
+  `x-auth-key`. *(Some servers use a dedicated KOReader-sync password separate
+  from your main web-account password.)*
+- **Proxy listen port:** defaults to `8080` (configurable to any unprivileged
+  port `1024–65535`).
 
-### Configuration screen
+Tap **Test Upstream** to verify connectivity (`GET <baseUrl>/users/auth`), then
+tap **Save & Restart**.
 
-- Upstream KOSync server URL
-- Username
-- KOReader-sync password (**a separate credential** from any
-  server-account password — it is the password whose MD5 is the
-  `x-auth-key`)
-- Proxy listen port
-- Sync status / last-forwarded state (last sync time, last forwarded
-  update, queued-update count, last error)
-- Battery-whitelist setup step (see Listener model)
+### 2. Point your reader app at the Bridge
 
-## Build & install
+In Kobalt, KOReader, Readest, or another KOSync client:
 
-GitHub Actions builds a release APK on tagged releases and publishes
-it to GitHub Releases, so the app can be installed and auto-updated
-via **Obtainium**. Release signing is wired to GitHub Actions secrets
-(`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`);
-no keystore is committed to the repo.
+- **Custom sync server URL:** `http://127.0.0.1:8080` (matching your configured
+  listen port).
+- **Username & password:** enter any non-empty placeholder values. Local auth
+  endpoints (`/users/auth`, `/users/create`) always succeed locally and those
+  local credentials never leave the device.
 
-## Status
+> **Note:** Make sure your books are stored in a folder scanned by the stock
+> Onyx Books Library (**Library Settings → Select folders → Rescan**); the
+> Bridge updates existing Onyx library rows and does not insert unindexed files.
 
-Proxy architecture adopted. Supersedes the
-original companion-app (pull/poll) design — see "Superseded design"
-below. VIABILITY.md's protocol and Onyx-write evidence carries over;
-its polling architecture does not.
+## How it works
 
-## Superseded design
+- **Loopback-only listener (`127.0.0.1`):** the HTTP/1.1 proxy binds strictly
+  to `127.0.0.1` on a single-user device, which is what makes accepting
+  arbitrary local credentials safe. The bind address is hardcoded to loopback
+  and cannot be widened.
+- **Closed 5-endpoint KOSync surface:** the proxy handles only
+  `GET /users/auth`, `POST /users/create`, `GET /healthcheck`,
+  `PUT /syncs/progress`, and `GET /syncs/progress/{bookHash}`. All other paths
+  and methods are rejected locally with HTTP `404` and never touch upstream.
+- **Compile-time credential isolation:** outbound requests use a typed
+  `UpstreamRequest` with no generic header map and no credential fields.
+  Upstream `x-auth-user` and `x-auth-key` headers are attached exclusively
+  inside the transport from the Bridge's stored configuration, and the offline
+  SQLite queue stores no credentials at all.
+- **Onyx library matching:** synced progress uses KOReader's partial-MD5
+  document hash (12 × 1 KiB exponential file samples, ≤ 12 KiB read per book,
+  cached in SQLite by path/size/mtime) with a filename-MD5 fallback to match
+  indexed books in `content://com.onyx.content.database.ContentProvider/Metadata`.
+  Percentages are truncated toward zero (`floor(fraction * 100)`) to match
+  reader display conventions.
+- **Why a loopback proxy instead of Android IPC:** alternatives such as custom
+  intents, AIDL, or patching individual reader apps were rejected because a
+  blocking loopback `accept()` is already event-driven with zero idle battery
+  cost, requires zero patches to third-party readers, and works uniformly with
+  every standard KOSync client.
 
-The original design was a standalone companion app that *pulled*
-progress from the KOSync server per book hash on a schedule and wrote
-it into the Boox library. It was viable (VIABILITY.md, 2026-12-14,
-"VIABLE WITH CAVEATS") but required periodic polling — exactly the
-battery cost the proxy design eliminates. The companion design is
-**superseded** and retained in git history for reference only.
+## Building from source
 
-## Target
+Requires JDK 17+ and Android SDK (`platforms;android-34`, `build-tools;34.0.0`
+/ `35.0.0`).
 
-BOOX Go 7 first; any Android-based Onyx device in principle.
+```bash
+# Verify generated protocol contract files match pinned counterparty sources
+python3 tools/generate_contract.py --check
 
-## Considered and rejected: Android-native IPC instead of the loopback listener
+# Run full unit test suite (pure JVM + Robolectric SQLite/Android tests)
+./gradlew testDebugUnitTest
 
-Alternatives to the loopback KOSync listener were considered: explicit
-intents/broadcasts, a bound service / AIDL interface, and a
-ContentProvider write performed by Kobalt — including the variant
-that patches Kobalt to emit one of these. All were rejected:
+# Generate JaCoCo coverage report and run Android Lint
+./gradlew jacocoTestReport lintDebug
 
-1. **No battery win.** The blocking loopback `accept()` is already
-   fully event-driven with zero idle cost; a Binder call wakes the
-   Bridge the same way a TCP connection to loopback does.
-2. **Merge debt.** Every IPC option requires forking or patching
-   Kobalt, a fast-moving beta — a perpetual merge burden for no
-   functional gain.
-3. **Disproportionate invasiveness.** Kobalt is Qt-based, so
-   Android-native IPC glue inside it is far more invasive than the
-   size of the feature warrants.
-4. **Generality is a project goal.** The KOSync proxy works for
-   KOReader and any other KOSync client unchanged; a Kobalt-specific
-   hook would not.
+# Build a release APK (unsigned locally unless signing env vars are set)
+./gradlew assembleRelease
+```
 
-The loopback proxy stands as the design.
+Release builds in GitHub Actions sign APKs via repository secrets
+(`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) and
+verify the signer SHA-256 against `EXPECTED_CERT_SHA256`; no keystore is
+committed to this repository.
+
+## Engineering documentation & credits
+
+- [POSTMORTEM.md](POSTMORTEM.md) — protocol contract generation, security
+  boundary architecture, and incident postmortems.
+- [REVIEW.md](REVIEW.md) — full codebase hardening audit, defaults audit, and
+  coverage metrics.
+- Onyx `Metadata` `ContentProvider` write path informed by
+  [Tukks/onyxbooxsync.koplugin](https://github.com/Tukks/onyxbooxsync.koplugin)
+  (MIT License).

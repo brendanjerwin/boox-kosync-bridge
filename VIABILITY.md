@@ -71,7 +71,7 @@ x-auth-key: <lowercase-32-char-hex-md5-of-utf8-password>
   local userkey = md5(password)
   local ok, status, body = pcall(client.authorize, client, username, userkey)
   ```
-- **Key derivation in Kobalt** (`nicoverbruggen/kobalt/sync/kosync.cpp:564-566`):
+- **Key derivation in Kobalt** (`nicoverbruggen/kobalt`, `src/sync/kosync.cpp:564-566`):
   ```cpp
   key = QCryptographicHash::hash(password.toUtf8(), QCryptographicHash::Md5).toHex();
   ```
@@ -169,7 +169,7 @@ Base URL is user-supplied (e.g., `https://sync.koreader.rocks` or `https://books
    - `PUT /api/koreader/syncs/progress` (`:52-56`)
    There is **no** bulk/list endpoint under `/api/koreader`.
 3. **KOReader client** (`plugins/kosync.koplugin/api.json` & `KOSyncClient.lua`): defines only `register`, `authorize`, `update_progress`, and `get_progress`.
-4. **Kobalt client** (`nicoverbruggen/kobalt/sync/kosync.cpp` & `src/hosts/android/app/src/org/kobalt/android/KosyncWork.java`): calls only:
+4. **Kobalt client** (`nicoverbruggen/kobalt`, `src/sync/kosync.cpp` & `src/hosts/android/app/src/org/kobalt/android/KosyncWork.java`): calls only:
    - `GET /users/auth` (`kosync.cpp:568`)
    - `GET /syncs/progress/<document>` (`kosync.cpp:598`, `KosyncWork.java:146`)
    - `PUT /syncs/progress` (`kosync.cpp:621`, `KosyncWork.java:171`)
@@ -206,7 +206,7 @@ function util.partialMD5(filepath)
 end
 ```
 
-**Kobalt's C++/Qt implementation** (`nicoverbruggen/kobalt/sync/kosync_progress.cpp:10-36`):
+**Kobalt's C++/Qt implementation** (`nicoverbruggen/kobalt`, `src/sync/kosync_progress.cpp:10-36`):
 ```cpp
 QByteArray documentDigest(QIODevice &file)
 {
@@ -551,7 +551,7 @@ Keep the UI to a **single high-contrast, monochrome, animation-free e-ink-friend
 | Reference Project | License | Reuse Rules for **Boox KOSync Bridge** |
 |---|---|---|
 | **`./onyx-plugin`** (`Tukks/onyxbooxsync.koplugin`, `./onyx-plugin/LICENSE`) | **MIT License** (Copyright (c) 2026 Giuseppe) | **Direct reuse permitted** with MIT copyright/permission notice if substantial code is copied. Recommended: write clean idiomatic Kotlin inspired by its proven `ContentProvider` URI/columns/broadcast patterns and credit Tukks in `README.md` / `NOTICE`. |
-| **Kobalt** (`nicoverbruggen/kobalt/LICENSE` & `README.md:59-63`) | Individual Kobalt source (`src/sync/`, `KosyncWork.java`, etc.): **MIT License** (Copyright (c) 2026 Nico Verbruggen; name "Kobalt" reserved). Combined binary/package: **GNU AGPL v3** (due to GPLv2+ CREngine/Blaze & AGPLv3 KOReader-base). | **Reference only — reimplement cleanly from scratch.** We bundle zero Kobalt/CREngine/Qt dependencies. Treating Kobalt purely as a behavioral reference for protocol quirks and WorkManager patterns eliminates any ambiguity around the combined AGPLv3 distribution and respects the Kobalt name reservation. |
+| **Kobalt** (`nicoverbruggen/kobalt`, `LICENSE` & `README.md:59-63`) | Individual Kobalt source (`src/sync/`, `KosyncWork.java`, etc.): **MIT License** (Copyright (c) 2026 Nico Verbruggen; name "Kobalt" reserved). Combined binary/package: **GNU AGPL v3** (due to GPLv2+ CREngine/Blaze & AGPLv3 KOReader-base). | **Reference only — reimplement cleanly from scratch.** We bundle zero Kobalt/CREngine/Qt dependencies. Treating Kobalt purely as a behavioral reference for protocol quirks and WorkManager patterns eliminates any ambiguity around the combined AGPLv3 distribution and respects the Kobalt name reservation. |
 | **KOReader** (`koreader/koreader/COPYING`) | **GNU AGPL v3** | **Reference only — do NOT copy code.** Wire protocol endpoints, headers, and the mathematical 12-offset partial MD5 algorithm are uncopyrightable interoperability facts; implement independently in Kotlin. |
 | **`koreader-sync-server`** (`COPYING`) & **Grimmory** (`LICENSE`) | **GNU AGPL v3** | **Reference only — do NOT copy code.** Used solely to verify server routes, headers, and response shapes. |
 | **`pid1/kosync-conformance`** (`SPEC.md`, `vectors/vectors.json`) | **CC0-1.0** (`LICENSE-SPEC`) for spec & vectors; BSD-3-Clause for verifier; **AGPL-3.0-or-later** for `vectors/samples.lua` | **Spec & golden vectors (`vectors.json`) may be reused freely** without attribution or copyleft obligations. Do **not** copy `vectors/samples.lua`. |

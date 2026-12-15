@@ -132,7 +132,9 @@ dependencies {
 }
 
 // Opt-in live verification harness against a self-hosted Grimmory instance.
-// Never wired into check/testDebugUnitTest; invoke explicitly via:
+// Never wired into check/testDebugUnitTest; invoke explicitly with local env files:
+//   KOSYNC_CREDS_FILE=/path/to/kosync.env \
+//   GRIMMORY_ACCOUNT_ENV_FILE=/path/to/account.env \
 //   ./gradlew :app:runLiveGrimmoryHarness
 tasks.register<JavaExec>("runLiveGrimmoryHarness") {
     group = "verification"

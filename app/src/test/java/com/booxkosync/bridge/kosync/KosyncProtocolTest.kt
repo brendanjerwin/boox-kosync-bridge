@@ -27,7 +27,7 @@ class KosyncProtocolTest {
               "document": "59D481D168CCA6267322F150C5F6A2A3",
               "progress": "/body/DocFragment[11]/body/div/p[7]/text().123",
               "percentage": 0.4213,
-              "device": "BOOX Go 7 (Kobalt)",
+              "device": "Boox Reader (Kobalt)",
               "device_id": "1A2B3C4D5E6F",
               "timestamp": 1790006348
             }
@@ -38,7 +38,7 @@ class KosyncProtocolTest {
         assertEquals("59d481d168cca6267322f150c5f6a2a3", payload!!.document.value)
         assertEquals(0.4213, payload.percentage!!.value, 1e-6)
         assertEquals(EpochSeconds.ofPositive(1790006348L), payload.timestamp)
-        assertEquals("BOOX Go 7 (Kobalt)", payload.device)
+        assertEquals("Boox Reader (Kobalt)", payload.device)
         assertEquals(DeviceId.ofOrNull("1A2B3C4D5E6F"), payload.deviceId)
     }
 
@@ -291,13 +291,13 @@ class KosyncProtocolTest {
 
     @Test
     fun parseProgressPayloadIgnoresMetadataAndArbitraryUnknownFieldsWithoutSideEffects() {
-        val raw = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/DocFragment[4]/body/p[9]/text().0","percentage":0.425,"device":"Boox Go 7","device_id":"dev-1","metadata":{"filename":"Dune (1965).epub","title":"Dune","authors":"Frank Herbert"},"custom_extra":{"nested":[1,2.5,null],"flag":true,"path":"a/b/c"}}"""
+        val raw = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/DocFragment[4]/body/p[9]/text().0","percentage":0.425,"device":"Boox Reader","device_id":"dev-1","metadata":{"filename":"Dune (1965).epub","title":"Dune","authors":"Frank Herbert"},"custom_extra":{"nested":[1,2.5,null],"flag":true,"path":"a/b/c"}}"""
         val parsed = KosyncProtocol.parseProgressPayload(raw)
         assertNotNull(parsed)
         assertEquals("59d481d168cca6267322f150c5f6a2a3", parsed!!.document.value)
         assertEquals(0.425, parsed.percentage!!.value, 1e-9)
         assertEquals("/body/DocFragment[4]/body/p[9]/text().0", parsed.progress)
-        assertEquals("Boox Go 7", parsed.device)
+        assertEquals("Boox Reader", parsed.device)
         assertEquals("dev-1", parsed.deviceId!!.value)
         assertNull(parsed.timestamp)
     }
