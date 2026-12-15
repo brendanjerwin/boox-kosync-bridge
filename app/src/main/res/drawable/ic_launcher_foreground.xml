@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- High-contrast monochrome book + bidirectional sync arrows for e-ink -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M28,28h52c2.2,0 4,1.8 4,4v44c0,2.2 -1.8,4 -4,4H28c-2.2,0 -4,-1.8 -4,-4V32c0,-2.2 1.8,-4 4,-4zM32,36v36h44V36H32z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M38,48l10,-7v4.5h18v5H48V55L38,48z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M70,60l-10,7v-4.5H42v-5h18V53L70,60z" />
+</vector>

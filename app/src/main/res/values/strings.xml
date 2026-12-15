@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Boox KOSync Bridge</string>
+    <string name="notification_channel_name">Local KOSync Proxy</string>
+    <string name="notification_channel_description">Minimal persistent notification keeping the loopback KOSync listener alive</string>
+    <string name="password_helper">Separate from any server account password. Hashed locally to lowercase MD5 for x-auth-key; never stored in plaintext.</string>
+    <string name="boox_freeze_steps">1. On the Boox home/apps screen, long-press Boox KOSync Bridge and tap Unfreeze (Boox freezes newly installed apps by default — look for the snowflake badge).\n2. Open Apps → App Management (or App Freeze / Optimization), select Boox KOSync Bridge, disable Auto-Freeze, and allow Stay Active in Background.\n3. Ensure your books folder is indexed in Onyx Library → Library Settings → Select Folders → Rescan.</string>
+</resources>
