@@ -105,3 +105,25 @@ battery cost the proxy design eliminates. The companion design is
 ## Target
 
 BOOX Go 7 first; any Android-based Onyx device in principle.
+
+## Considered and rejected: Android-native IPC instead of the loopback listener
+
+Alternatives to the loopback KOSync listener were considered: explicit
+intents/broadcasts, a bound service / AIDL interface, and a
+ContentProvider write performed by Kobalt — including the variant
+that patches Kobalt to emit one of these. All were rejected:
+
+1. **No battery win.** The blocking loopback `accept()` is already
+   fully event-driven with zero idle cost; a Binder call wakes the
+   Bridge the same way a TCP connection to loopback does.
+2. **Merge debt.** Every IPC option requires forking or patching
+   Kobalt, a fast-moving beta — a perpetual merge burden for no
+   functional gain.
+3. **Disproportionate invasiveness.** Kobalt is Qt-based, so
+   Android-native IPC glue inside it is far more invasive than the
+   size of the feature warrants.
+4. **Generality is a project goal.** The KOSync proxy works for
+   KOReader and any other KOSync client unchanged; a Kobalt-specific
+   hook would not.
+
+The loopback proxy stands as the design.
