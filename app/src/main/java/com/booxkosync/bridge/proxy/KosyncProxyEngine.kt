@@ -2,6 +2,10 @@ package com.booxkosync.bridge.proxy
 
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.data.SyncStatusRecorder
+import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.WireBookHash
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.UpstreamForwarder
@@ -10,9 +14,12 @@ import com.booxkosync.bridge.kosync.UpstreamRequest
 import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
 import com.booxkosync.bridge.queue.FlushOutcome
+import com.booxkosync.bridge.queue.ProgressBaselineStore
 import com.booxkosync.bridge.queue.RetryScheduler
 import com.booxkosync.bridge.queue.UpdateQueueStore
 import com.booxkosync.bridge.queue.UpstreamQueueFlusher
+import org.json.JSONObject
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Core KOSync proxy request handler.
@@ -21,12 +28,16 @@ import com.booxkosync.bridge.queue.UpstreamQueueFlusher
  * - `GET /users/auth` — answered locally with success for ANY credentials.
  * - `POST /users/create` — answered locally with 201 for ANY credentials.
  * - `GET /healthcheck` — answered locally with `{"state":"OK"}`.
- * - `PUT /syncs/progress` — writes Onyx library DB + forwards upstream using
- *   canonical generated path & bridge-configured credentials; queues on
- *   offline / 429 / 5xx / 401 / 403.
+ * - `PUT /syncs/progress` — enforces the per-document forward-only baseline
+ *   (dropping any regression below the persisted baseline without forwarding,
+ *   queueing, or writing Onyx, while acking safely so the reader does not
+ *   error-loop); for non-regressing updates, writes Onyx library DB + forwards
+ *   upstream using canonical generated path & bridge-configured credentials
+ *   (advancing the persisted baseline on 2xx); queues on offline/429/5xx/401/403.
  * - `GET /syncs/progress/{bookHash}` — forwards upstream using canonical
- *   generated path & bridge-configured credentials + updates Onyx; falls back
- *   to queued copy or local 502 on offline / 401 / 403 / unconfigured.
+ *   generated path & bridge-configured credentials, advances persisted baseline
+ *   and updates Onyx on 200; falls back to queued copy (never below baseline)
+ *   or local 502 on offline/401/403/unconfigured.
  * - Everything else (including `DELETE /users/me`, `PUT /users/password`,
  *   discovery probes, or path traversal) is refused locally with 404 and
  *   never reaches the upstream server.
@@ -48,8 +59,10 @@ class KosyncProxyEngine(
     private val queueStore: UpdateQueueStore,
     private val forwarder: UpstreamForwarder,
     private val retryScheduler: RetryScheduler,
+    private val baselineStore: ProgressBaselineStore,
     private val onQueueChanged: () -> Unit = {},
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> EpochMillis = { EpochMillis.now() },
+    private val flushLock: ReentrantLock = UpstreamQueueFlusher.SHARED_FLUSH_LOCK
 ) {
 
     fun handle(request: LocalHttpRequest): LocalHttpResponse {
@@ -58,33 +71,29 @@ class KosyncProxyEngine(
         val cleanPath = KosyncProtocol.cleanRoutePath(target)
 
         return when {
-            // Local auth endpoints are answered HERE, never proxied: any
-            // presented credentials succeed (see the security model above).
-            // In v0.1.0 these fell through to passthrough and the local
-            // client's random credentials were forwarded upstream. See POSTMORTEM.md.
             method == "GET" && KosyncProtocol.isUsersAuthRoute(cleanPath) ->
                 handleLocalAuth(request)
 
             method == "POST" && KosyncProtocol.isUsersCreateRoute(cleanPath) ->
                 handleLocalCreate(request)
 
-            // Healthcheck is a local liveness probe: answered locally, always,
-            // regardless of upstream configuration.
             method == "GET" && KosyncProtocol.isHealthcheckRoute(cleanPath) ->
                 LocalHttpResponse.json(200, KosyncProtocol.localHealthcheckBody())
 
             method == "PUT" && KosyncProtocol.isPutProgressPath(target) ->
                 handlePutProgress(request)
 
-            method == "GET" && KosyncProtocol.extractRawDocumentFromGetProgressPath(target) != null ->
-                handleGetProgress(request, KosyncProtocol.extractRawDocumentFromGetProgressPath(target)!!)
+            method == "GET" -> {
+                val wireDoc = KosyncProtocol.extractWireDocumentFromGetProgressPath(target)
+                if (wireDoc != null) {
+                    handleGetProgress(request, wireDoc)
+                } else {
+                    LocalHttpResponse.json(404, KosyncProtocol.jsonMessage("Not a KOSync endpoint"))
+                }
+            }
 
-            // Closed route surface: no generic passthrough exists. Unrecognized
-            // methods/paths (including account-mutating routes like DELETE /users/me,
-            // PUT /users/password, discovery probes, or traversal paths) are
-            // refused locally and can never wield the bridge's upstream credentials.
             else ->
-                LocalHttpResponse.json(404, """{"message":"Not a KOSync endpoint"}""")
+                LocalHttpResponse.json(404, KosyncProtocol.jsonMessage("Not a KOSync endpoint"))
         }
     }
 
@@ -103,19 +112,18 @@ class KosyncProxyEngine(
 
     /**
      * POST /users/create — answered locally with 201 for the same accept-any
-     * reason. Nothing is created, nothing is sent upstream (Grimmory has
-     * registration disabled), and configured credentials are never accessed.
+     * reason. Nothing is created, nothing is sent upstream, and configured
+     * credentials are never accessed.
      */
     private fun handleLocalCreate(request: LocalHttpRequest): LocalHttpResponse {
         val bodyUser = try {
-            org.json.JSONObject(request.body.toString(Charsets.UTF_8))
-                .optString(GeneratedKosyncContract.AUTH_USER_FIELD, "")
+            val obj = JSONObject(request.body.toString(Charsets.UTF_8))
+            val field = GeneratedKosyncContract.AUTH_USER_FIELD
+            if (obj.has(field) && !obj.isNull(field)) (obj.opt(field) as? String)?.takeIf { it.isNotBlank() } else null
         } catch (_: Exception) {
-            ""
+            null
         }
-        val username = bodyUser.ifBlank {
-            request.header(KosyncProtocol.HEADER_AUTH_USER)
-        }
+        val username = bodyUser ?: request.header(KosyncProtocol.HEADER_AUTH_USER)
         return LocalHttpResponse.json(
             statusCode = GeneratedKosyncContract.CREATE_SUCCESS_STATUS,
             jsonBody = KosyncProtocol.localCreateSuccessBody(username)
@@ -123,9 +131,28 @@ class KosyncProxyEngine(
     }
 
     private fun handlePutProgress(request: LocalHttpRequest): LocalHttpResponse {
-        val nowMs = clockMs()
+        val now = clock()
         val bodyText = request.body.toString(Charsets.UTF_8)
         val payload = KosyncProtocol.parseProgressPayload(bodyText)
+
+        // Forward-only regression guard (see REVIEW.md F-00):
+        // Never allow a PUT whose percentage is below the persisted per-document
+        // baseline (most recent pulled or forwarded progress) to cross the proxy.
+        // Drop it, record visibly with both percentages, and return a contract-safe
+        // 200 {"document":...,"timestamp":...} ack so the reader never error-loops.
+        if (payload != null && payload.percentage != null) {
+            val baseline = baselineStore.getBaseline(payload.document)
+            if (baseline != null && payload.percentage < baseline) {
+                val err = "Dropped progress regression (${payload.document.shortLabel()}): " +
+                    "${payload.percentage.toPercentLabel()} < baseline ${baseline.toPercentLabel()}"
+                statusRecorder.recordError(err, queueStore.count())
+                return LocalHttpResponse.json(
+                    statusCode = 200,
+                    jsonBody = KosyncProtocol.formatPutAck(payload.document, now.toSeconds()),
+                    extraHeaders = listOf("X-Boox-KOSync-Dropped" to "regression")
+                )
+            }
+        }
 
         // 1. Write progress locally to Onyx Books Library immediately (works even offline).
         val onyxResult = if (payload != null) {
@@ -137,24 +164,27 @@ class KosyncProxyEngine(
         val config = configProvider.getConfig()
         val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
         val contentType = request.header("Content-Type")
-        val docId = payload?.document ?: "unknown"
+        val docHash = payload?.document
         val pctLabel = KosyncProtocol.formatPercentLabel(payload?.percentage)
-        val bookLabel = formatBookLabel(onyxResult, docId)
+        val bookLabel = formatBookLabel(onyxResult, docHash)
         val onyxNote = formatOnyxNote(onyxResult)
 
-        // 2. If upstream URL is not yet configured, queue durably so progress is never dropped.
-        if (!config.hasUpstreamUrl) {
-            val err = "Upstream URL not configured — queued locally"
+        fun queuePut(error: String): LocalHttpResponse {
             return enqueueAndAck(
-                docId = docId,
+                document = docHash,
                 requestBody = bodyText,
                 acceptHeader = accept,
                 contentType = contentType,
                 percentage = payload?.percentage,
-                nowMs = nowMs,
+                now = now,
                 summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
-                error = err
+                error = error
             )
+        }
+
+        // 2. If upstream URL is not yet configured, queue durably so progress is never dropped.
+        if (!config.hasUpstreamUrl) {
+            return queuePut("Upstream URL not configured — queued locally")
         }
 
         // 3. Forward directly to upstream on this reader-triggered wake, using
@@ -174,11 +204,16 @@ class KosyncProxyEngine(
             is UpstreamOutcome.HttpResponse -> {
                 when {
                     outcome.statusCode in 200..299 -> {
-                        // Drop any stale queued entry for this same document before draining others
-                        if (payload != null) {
-                            queueStore.removeByDocument(payload.document)
+                        // Advance persisted per-document forward-only baseline on successful PUT.
+                        if (payload?.percentage != null) {
+                            baselineStore.recordForwardProgress(payload.document, payload.percentage, now)
                         }
-                        // Piggyback drain of any previously queued offline updates on this same wake
+                        // Drop any stale queued entry for this same document before draining others.
+                        if (docHash != null) {
+                            queueStore.removeByDocument(docHash)
+                        }
+                        // Piggyback drain of previously queued offline updates (non-blocking if
+                        // WorkManager is already actively draining the queue).
                         var piggybackError: String? = null
                         if (queueStore.count() > 0) {
                             when (val flushOutcome = UpstreamQueueFlusher(
@@ -186,8 +221,10 @@ class KosyncProxyEngine(
                                 statusRecorder = statusRecorder,
                                 queueStore = queueStore,
                                 forwarder = forwarder,
-                                clockMs = clockMs
-                            ).flushAll()) {
+                                baselineStore = baselineStore,
+                                clock = clock,
+                                flushLock = flushLock
+                            ).flushAll(skipIfBusy = true)) {
                                 is FlushOutcome.RetryableFailure -> {
                                     piggybackError = flushOutcome.error
                                     retryScheduler.scheduleRetry()
@@ -195,58 +232,32 @@ class KosyncProxyEngine(
                                 is FlushOutcome.NonRetryableFailure -> {
                                     piggybackError = flushOutcome.error
                                 }
-                                is FlushOutcome.AllFlushed -> Unit
+                                is FlushOutcome.AllFlushed,
+                                is FlushOutcome.AlreadyInProgress -> Unit
                             }
                         }
                         val remaining = queueStore.count()
                         val summary = "$pctLabel • $bookLabel (Upstream OK; $onyxNote)"
                         if (piggybackError != null) {
-                            statusRecorder.recordQueued(nowMs, summary, remaining, piggybackError)
+                            statusRecorder.recordQueued(now, summary, remaining, piggybackError)
                         } else {
-                            statusRecorder.recordForwarded(nowMs, summary, remaining)
+                            statusRecorder.recordForwarded(now, summary, remaining)
                         }
                         onQueueChanged()
                         LocalHttpResponse.fromUpstream(outcome)
                     }
 
-                    outcome.statusCode == 429 || outcome.statusCode >= 500 -> {
-                        val err = "Upstream HTTP ${outcome.statusCode} — queued for backoff retry"
-                        enqueueAndAck(
-                            docId = docId,
-                            requestBody = bodyText,
-                            acceptHeader = accept,
-                            contentType = contentType,
-                            percentage = payload?.percentage,
-                            nowMs = nowMs,
-                            summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
-                            error = err
-                        )
-                    }
+                    KosyncProtocol.isRetryableUpstreamStatus(outcome.statusCode) ->
+                        queuePut("Upstream HTTP ${outcome.statusCode} — queued for backoff retry")
 
-                    outcome.statusCode == 401 || outcome.statusCode == 403 -> {
-                        // The upstream rejected the BRIDGE's configured
-                        // credentials — the local reader did nothing wrong
-                        // and must never see this as its own auth failure.
-                        // Queue the progress (never drop it), ack locally,
-                        // and surface the real problem in the sync status
-                        // where the owner will see it. See POSTMORTEM.md.
-                        val err = "Upstream HTTP ${outcome.statusCode} with the bridge's configured " +
-                            "credentials — progress queued locally; check the upstream " +
-                            "username / KOReader-sync password in Bridge settings"
-                        enqueueAndAck(
-                            docId = docId,
-                            requestBody = bodyText,
-                            acceptHeader = accept,
-                            contentType = contentType,
-                            percentage = payload?.percentage,
-                            nowMs = nowMs,
-                            summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
-                            error = err
+                    KosyncProtocol.isAuthRejectedStatus(outcome.statusCode) ->
+                        queuePut(
+                            "Upstream HTTP ${outcome.statusCode} with the bridge's configured " +
+                                "credentials — progress queued locally; check the upstream " +
+                                "username / KOReader-sync password in Bridge settings"
                         )
-                    }
 
                     else -> {
-                        // Other non-transient errors (e.g. 404/412): propagate verbatim
                         val err = "Upstream HTTP ${outcome.statusCode} on PUT " +
                             "${GeneratedKosyncContract.PROGRESS_PUT_PATH} ($onyxNote)"
                         statusRecorder.recordError(err, queueStore.count())
@@ -255,46 +266,28 @@ class KosyncProxyEngine(
                 }
             }
 
-            is UpstreamOutcome.NetworkError -> {
-                val err = "Upstream unreachable (${outcome.message}) — queued for retry"
-                enqueueAndAck(
-                    docId = docId,
-                    requestBody = bodyText,
-                    acceptHeader = accept,
-                    contentType = contentType,
-                    percentage = payload?.percentage,
-                    nowMs = nowMs,
-                    summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
-                    error = err
-                )
-            }
+            is UpstreamOutcome.NetworkError ->
+                queuePut("Upstream unreachable (${outcome.message}) — queued for retry")
         }
     }
 
-    private fun handleGetProgress(request: LocalHttpRequest, rawDocumentHash: String): LocalHttpResponse {
-        val nowMs = clockMs()
-        val documentHash = rawDocumentHash.lowercase()
+    private fun handleGetProgress(request: LocalHttpRequest, wireDoc: WireBookHash): LocalHttpResponse {
+        val now = clock()
+        val documentHash = wireDoc.normalized
         val config = configProvider.getConfig()
         val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
 
         if (!config.hasUpstreamUrl) {
-            val queued = queueStore.findLatestForDocument(documentHash)
-            if (queued != null) {
-                return LocalHttpResponse.json(
-                    statusCode = 200,
-                    jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAtMs),
-                    extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
-                )
-            }
+            queuedGetFallbackResponse(documentHash)?.let { return it }
             val err = "Upstream KOSync URL not configured"
             statusRecorder.recordError(err, queueStore.count())
-            return LocalHttpResponse.json(502, """{"message":"Upstream KOSync URL not configured"}""")
+            return LocalHttpResponse.json(502, KosyncProtocol.jsonMessage(err))
         }
 
         val outcome = forwarder.forward(
             UpstreamRequest(
                 method = "GET",
-                pathAndQuery = KosyncProtocol.buildGetProgressPath(rawDocumentHash),
+                pathAndQuery = KosyncProtocol.buildGetProgressPath(wireDoc),
                 accept = accept,
                 body = null
             )
@@ -305,41 +298,34 @@ class KosyncProxyEngine(
                 if (outcome.statusCode == 200) {
                     val bodyText = outcome.body.toString(Charsets.UTF_8)
                     val payload = KosyncProtocol.parseProgressPayload(bodyText, fallbackDocument = documentHash)
-                    if (payload?.percentage != null && payload.percentage > 0.0) {
-                        val onyxResult = onyxSink.applyProgress(payload, protectNewerLocal = true)
-                        if (onyxResult is OnyxWriteResult.Updated) {
-                            val pct = KosyncProtocol.formatPercentLabel(payload.percentage)
-                            statusRecorder.recordForwarded(
-                                timestampMs = nowMs,
-                                summary = "Pulled $pct • ${onyxResult.bookTitle} (Onyx updated)",
-                                queuedCount = queueStore.count()
-                            )
+                    if (payload?.percentage != null) {
+                        // Record pulled progress in the persisted forward-only baseline.
+                        baselineStore.recordForwardProgress(documentHash, payload.percentage, now)
+                        if (payload.percentage.isPositive) {
+                            val onyxResult = onyxSink.applyProgress(payload, protectNewerLocal = true)
+                            if (onyxResult is OnyxWriteResult.Updated) {
+                                val pct = KosyncProtocol.formatPercentLabel(payload.percentage)
+                                statusRecorder.recordForwarded(
+                                    timestamp = now,
+                                    summary = "Pulled $pct • ${onyxResult.bookTitle} (Onyx updated)",
+                                    queuedCount = queueStore.count()
+                                )
+                            }
                         }
                     }
-                } else if (outcome.statusCode == 401 || outcome.statusCode == 403 || outcome.statusCode == 412) {
+                } else if (KosyncProtocol.isAuthRejectedStatus(outcome.statusCode) || outcome.statusCode == 412) {
                     statusRecorder.recordError(
                         "Upstream HTTP ${outcome.statusCode} on GET " +
                             "${GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE} with configured credentials",
                         queueStore.count()
                     )
-                    // Same rule as PUT: a rejection of the bridge's configured
-                    // credentials is the bridge's problem, not the reader's.
-                    // If we hold a queued copy of this book's progress, serve
-                    // it; otherwise answer with a local 502 (which Kobalt and
-                    // KOReader treat as a server/network error, never as a
-                    // local reader auth failure).
-                    if (outcome.statusCode == 401 || outcome.statusCode == 403) {
-                        val queued = queueStore.findLatestForDocument(documentHash)
-                        if (queued != null) {
-                            return LocalHttpResponse.json(
-                                statusCode = 200,
-                                jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAtMs),
-                                extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
-                            )
-                        }
+                    if (KosyncProtocol.isAuthRejectedStatus(outcome.statusCode)) {
+                        queuedGetFallbackResponse(documentHash)?.let { return it }
                         return LocalHttpResponse.json(
                             502,
-                            """{"message":"Upstream rejected the bridge's configured credentials — see Bridge sync status"}"""
+                            KosyncProtocol.jsonMessage(
+                                "Upstream rejected the bridge's configured credentials — see Bridge sync status"
+                            )
                         )
                     }
                 }
@@ -347,60 +333,79 @@ class KosyncProxyEngine(
             }
 
             is UpstreamOutcome.NetworkError -> {
-                // Offline fallback: return latest locally queued update for this book if present
-                val queued = queueStore.findLatestForDocument(documentHash)
-                if (queued != null) {
-                    return LocalHttpResponse.json(
-                        statusCode = 200,
-                        jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAtMs),
-                        extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
-                    )
-                }
+                queuedGetFallbackResponse(documentHash)?.let { return it }
                 statusRecorder.recordError(
                     "Upstream unreachable on GET progress: ${outcome.message}",
                     queueStore.count()
                 )
-                LocalHttpResponse.json(502, """{"message":"Upstream KOSync server unreachable"}""")
+                LocalHttpResponse.json(502, KosyncProtocol.jsonMessage("Upstream KOSync server unreachable"))
             }
         }
     }
 
+    private fun queuedGetFallbackResponse(documentHash: BookHash): LocalHttpResponse? {
+        val queued = queueStore.findLatestForDocument(documentHash) ?: return null
+        val baseline = baselineStore.getBaseline(documentHash)
+        val queuedPct = queued.percentage
+            ?: KosyncProtocol.parseProgressPayload(queued.requestBody, fallbackDocument = documentHash)?.percentage
+        // Never serve a queued body whose percentage is below the persisted baseline.
+        if (baseline != null && (queuedPct == null || queuedPct < baseline)) {
+            val remaining = queueStore.remove(queued.id)
+            statusRecorder.recordError(
+                "Dropped queued GET fallback regression (${documentHash.shortLabel()}): " +
+                    "${KosyncProtocol.formatPercentLabel(queuedPct)} < baseline ${baseline.toPercentLabel()}",
+                remaining
+            )
+            return null
+        }
+        return LocalHttpResponse.json(
+            statusCode = 200,
+            jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAt),
+            extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+        )
+    }
+
     private fun enqueueAndAck(
-        docId: String,
+        document: BookHash?,
         requestBody: String,
         acceptHeader: String,
         contentType: String?,
-        percentage: Double?,
-        nowMs: Long,
+        percentage: ProgressFraction?,
+        now: EpochMillis,
         summary: String,
         error: String
     ): LocalHttpResponse {
         val queuedCount = queueStore.enqueueOrReplace(
-            document = docId,
+            document = document,
             requestBody = requestBody,
             acceptHeader = acceptHeader,
             contentType = contentType,
             percentage = percentage,
-            createdAtMs = nowMs,
+            createdAt = now,
             initialError = error
         )
         retryScheduler.scheduleRetry()
-        statusRecorder.recordQueued(nowMs, summary, queuedCount, error)
+        statusRecorder.recordQueued(now, summary, queuedCount, error)
         onQueueChanged()
 
+        val ackBody = if (document != null) {
+            KosyncProtocol.formatPutAck(document, now.toSeconds())
+        } else {
+            KosyncProtocol.jsonMessage("Queued")
+        }
         return LocalHttpResponse.json(
             statusCode = 200,
-            jsonBody = KosyncProtocol.formatQueuedPutAck(docId, nowMs / 1000L),
+            jsonBody = ackBody,
             extraHeaders = listOf("X-Boox-KOSync-Queued" to "true")
         )
     }
 
-    private fun formatBookLabel(onyxResult: OnyxWriteResult, docId: String): String {
+    private fun formatBookLabel(onyxResult: OnyxWriteResult, docHash: BookHash?): String {
         return when (onyxResult) {
             is OnyxWriteResult.Updated -> onyxResult.bookTitle
             is OnyxWriteResult.Unchanged -> onyxResult.bookTitle
             is OnyxWriteResult.SkippedLocalNewer -> onyxResult.bookTitle
-            else -> "${docId.take(8)}…"
+            else -> docHash?.shortLabel() ?: "unknown"
         }
     }
 

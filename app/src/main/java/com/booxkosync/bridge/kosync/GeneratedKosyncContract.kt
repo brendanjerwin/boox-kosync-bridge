@@ -34,6 +34,7 @@ object GeneratedKosyncContract {
     const val CREATE_SUCCESS_STATUS = 201
     const val HEALTHCHECK_STATE_FIELD = "state"
     const val HEALTHCHECK_STATE_VALUE = "OK"
+    const val NO_PROGRESS_BODY = "{}"
 
     // KoreaderProgress DTO field names (Jackson serialization names).
     const val FIELD_TIMESTAMP = "timestamp"

@@ -91,6 +91,7 @@ GRIMMORY_FILES = {
 KOREADER_FILES = {
     "client": "plugins/kosync.koplugin/KOSyncClient.lua",
     "api_spec": "plugins/kosync.koplugin/api.json",
+    "main": "plugins/kosync.koplugin/main.lua",
 }
 
 SYNC_SERVER_FILES = {
@@ -524,6 +525,27 @@ def main() -> int:
         "reference server PUT ack {document, timestamp}",
         re.DOTALL,
     )
+    # Universal safe "no progress" GET response shape: HTTP 200 with empty JSON object "{}"
+    # Cross-checked across reference koreader-sync-server, KOReader, and Kobalt.
+    get_progress_ref = extract_brace_block(
+        r'function SyncsController:get_progress\(\).*?local res\s*=\s*\{',
+        ref_srv["controller"],
+        "reference server get_progress empty res table",
+        re.DOTALL,
+    )
+    require_equal(get_progress_ref.strip(), "", "reference server empty progress table {}")
+    require("return 200, res", ref_srv["controller"], "reference server returning 200 with empty {} when no progress")
+    require(
+        "if not body.percentage then",
+        kr["main"],
+        "KOReader treating empty {} (missing percentage) as no-progress",
+    )
+    require(
+        "if (object.isEmpty())",
+        kb["progress"],
+        "Kobalt parseProgress treating empty {} as valid no-progress (found=false)",
+    )
+    no_progress_body = "{}"
 
     # =========================================================================
     # 4. Cross-check Kobalt client acceptance contract
@@ -626,6 +648,7 @@ def main() -> int:
         "@@CREATE_SUCCESS_STATUS@@": str(create_success_status),
         "@@HEALTHCHECK_STATE_FIELD@@": kotlin_escape(healthcheck_state_field),
         "@@HEALTHCHECK_STATE_VALUE@@": kotlin_escape(healthcheck_state_value),
+        "@@NO_PROGRESS_BODY@@": kotlin_escape(no_progress_body),
     }
 
     prod = PROD_TEMPLATE
@@ -731,6 +754,7 @@ object GeneratedKosyncContract {
     const val CREATE_SUCCESS_STATUS = @@CREATE_SUCCESS_STATUS@@
     const val HEALTHCHECK_STATE_FIELD = "@@HEALTHCHECK_STATE_FIELD@@"
     const val HEALTHCHECK_STATE_VALUE = "@@HEALTHCHECK_STATE_VALUE@@"
+    const val NO_PROGRESS_BODY = "@@NO_PROGRESS_BODY@@"
 
     // KoreaderProgress DTO field names (Jackson serialization names).
     @@FIELD_CONSTS@@

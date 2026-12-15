@@ -2,23 +2,26 @@ package com.booxkosync.bridge.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.booxkosync.bridge.hash.PartialMd5Hasher
-import com.booxkosync.bridge.kosync.KosyncProtocol
+import androidx.core.content.edit
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.KosyncAuthKey
+import com.booxkosync.bridge.domain.ListenPort
 
 data class BridgeConfig(
-    val upstreamUrl: String,
+    val upstreamUrl: BaseUrl?,
     val username: String,
-    val authKey: String,
-    val listenPort: Int,
+    val authKey: KosyncAuthKey?,
+    val listenPort: ListenPort,
     val proxyEnabled: Boolean,
     val booxWhitelistConfirmed: Boolean
 ) {
-    val hasAuthKey: Boolean get() = authKey.isNotBlank()
-    val hasUpstreamUrl: Boolean get() = upstreamUrl.isNotBlank()
+    val hasAuthKey: Boolean get() = authKey != null
+    val hasUpstreamUrl: Boolean get() = upstreamUrl != null
 }
 
 data class SyncStatusSnapshot(
-    val lastSyncTimeMs: Long,
+    val lastSyncTime: EpochMillis?,
     val lastForwardedSummary: String,
     val queuedCount: Int,
     val lastError: String
@@ -29,8 +32,8 @@ interface BridgeConfigProvider {
 }
 
 interface SyncStatusRecorder {
-    fun recordForwarded(timestampMs: Long, summary: String, queuedCount: Int)
-    fun recordQueued(timestampMs: Long, summary: String, queuedCount: Int, error: String)
+    fun recordForwarded(timestamp: EpochMillis, summary: String, queuedCount: Int)
+    fun recordQueued(timestamp: EpochMillis, summary: String, queuedCount: Int, error: String)
     fun recordError(error: String, queuedCount: Int? = null)
     fun updateQueuedCount(queuedCount: Int)
     fun getStatus(): SyncStatusSnapshot
@@ -38,7 +41,7 @@ interface SyncStatusRecorder {
 
 /**
  * Private SharedPreferences persistence for proxy settings and last-forwarded sync state.
- * Plaintext KOReader-sync password is never persisted — only its lowercase MD5 (`x-auth-key`).
+ * Plaintext KOReader-sync password is never persisted — only its typed [KosyncAuthKey] (lowercase MD5).
  */
 class ConfigStore(context: Context) : BridgeConfigProvider, SyncStatusRecorder {
 
@@ -48,76 +51,86 @@ class ConfigStore(context: Context) : BridgeConfigProvider, SyncStatusRecorder {
     )
 
     override fun getConfig(): BridgeConfig {
+        val rawUrl = prefs.getString(KEY_UPSTREAM_URL, "").orEmpty()
+        val rawKey = prefs.getString(KEY_AUTH_KEY, "").orEmpty()
+        val port = if (prefs.contains(KEY_LISTEN_PORT)) {
+            ListenPort.parseUserPort(prefs.getInt(KEY_LISTEN_PORT, -1)) ?: ListenPort.DEFAULT
+        } else {
+            ListenPort.DEFAULT
+        }
         return BridgeConfig(
-            upstreamUrl = prefs.getString(KEY_UPSTREAM_URL, "").orEmpty(),
+            upstreamUrl = BaseUrl.parseOrNull(rawUrl),
             username = prefs.getString(KEY_USERNAME, "").orEmpty(),
-            authKey = prefs.getString(KEY_AUTH_KEY, "").orEmpty(),
-            listenPort = prefs.getInt(KEY_LISTEN_PORT, DEFAULT_PORT).coerceIn(MIN_PORT, MAX_PORT),
+            authKey = KosyncAuthKey.parseHex(rawKey),
+            listenPort = port,
             proxyEnabled = prefs.getBoolean(KEY_PROXY_ENABLED, true),
             booxWhitelistConfirmed = prefs.getBoolean(KEY_BOOX_WHITELIST_CONFIRMED, false)
         )
     }
 
     fun saveSettings(
-        upstreamUrl: String,
+        upstreamUrl: BaseUrl?,
         username: String,
         newPlaintextPassword: String?,
-        listenPort: Int
+        listenPort: ListenPort
     ) {
-        val normalizedUrl = KosyncProtocol.normalizeBaseUrl(upstreamUrl)
-        val clampedPort = listenPort.coerceIn(MIN_PORT, MAX_PORT)
-        val editor = prefs.edit()
-            .putString(KEY_UPSTREAM_URL, normalizedUrl)
-            .putString(KEY_USERNAME, username.trim())
-            .putInt(KEY_LISTEN_PORT, clampedPort)
-
-        if (!newPlaintextPassword.isNullOrEmpty()) {
-            editor.putString(KEY_AUTH_KEY, PartialMd5Hasher.md5Hex(newPlaintextPassword))
+        prefs.edit {
+            putString(KEY_UPSTREAM_URL, upstreamUrl?.value.orEmpty())
+            putString(KEY_USERNAME, username.trim())
+            putInt(KEY_LISTEN_PORT, listenPort.value)
+            if (!newPlaintextPassword.isNullOrEmpty()) {
+                putString(KEY_AUTH_KEY, KosyncAuthKey.fromPlaintextPassword(newPlaintextPassword).hex)
+            }
         }
-        editor.apply()
     }
 
     fun setProxyEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_PROXY_ENABLED, enabled).apply()
+        prefs.edit { putBoolean(KEY_PROXY_ENABLED, enabled) }
     }
 
     fun setBooxWhitelistConfirmed(confirmed: Boolean) {
-        prefs.edit().putBoolean(KEY_BOOX_WHITELIST_CONFIRMED, confirmed).apply()
+        prefs.edit { putBoolean(KEY_BOOX_WHITELIST_CONFIRMED, confirmed) }
     }
 
-    override fun recordForwarded(timestampMs: Long, summary: String, queuedCount: Int) {
-        prefs.edit()
-            .putLong(KEY_LAST_SYNC_TIME_MS, timestampMs)
-            .putString(KEY_LAST_FORWARDED_SUMMARY, summary)
-            .putInt(KEY_QUEUED_COUNT, queuedCount)
-            .putString(KEY_LAST_ERROR, "")
-            .apply()
+    override fun recordForwarded(timestamp: EpochMillis, summary: String, queuedCount: Int) {
+        prefs.edit {
+            putLong(KEY_LAST_SYNC_TIME_MS, timestamp.value)
+            putString(KEY_LAST_FORWARDED_SUMMARY, summary)
+            putInt(KEY_QUEUED_COUNT, queuedCount)
+            putString(KEY_LAST_ERROR, "")
+        }
     }
 
-    override fun recordQueued(timestampMs: Long, summary: String, queuedCount: Int, error: String) {
-        prefs.edit()
-            .putLong(KEY_LAST_SYNC_TIME_MS, timestampMs)
-            .putString(KEY_LAST_FORWARDED_SUMMARY, summary)
-            .putInt(KEY_QUEUED_COUNT, queuedCount)
-            .putString(KEY_LAST_ERROR, error)
-            .apply()
+    override fun recordQueued(timestamp: EpochMillis, summary: String, queuedCount: Int, error: String) {
+        prefs.edit {
+            putLong(KEY_LAST_SYNC_TIME_MS, timestamp.value)
+            putString(KEY_LAST_FORWARDED_SUMMARY, summary)
+            putInt(KEY_QUEUED_COUNT, queuedCount)
+            putString(KEY_LAST_ERROR, error)
+        }
     }
 
     override fun recordError(error: String, queuedCount: Int?) {
-        val editor = prefs.edit().putString(KEY_LAST_ERROR, error)
-        if (queuedCount != null) {
-            editor.putInt(KEY_QUEUED_COUNT, queuedCount)
+        prefs.edit {
+            putString(KEY_LAST_ERROR, error)
+            if (queuedCount != null) {
+                putInt(KEY_QUEUED_COUNT, queuedCount)
+            }
         }
-        editor.apply()
     }
 
     override fun updateQueuedCount(queuedCount: Int) {
-        prefs.edit().putInt(KEY_QUEUED_COUNT, queuedCount).apply()
+        prefs.edit { putInt(KEY_QUEUED_COUNT, queuedCount) }
     }
 
     override fun getStatus(): SyncStatusSnapshot {
+        val rawLastSync = if (prefs.contains(KEY_LAST_SYNC_TIME_MS)) {
+            prefs.getLong(KEY_LAST_SYNC_TIME_MS, 0L).takeIf { it > 0L }?.let { EpochMillis(it) }
+        } else {
+            null
+        }
         return SyncStatusSnapshot(
-            lastSyncTimeMs = prefs.getLong(KEY_LAST_SYNC_TIME_MS, 0L),
+            lastSyncTime = rawLastSync,
             lastForwardedSummary = prefs.getString(KEY_LAST_FORWARDED_SUMMARY, "").orEmpty(),
             queuedCount = prefs.getInt(KEY_QUEUED_COUNT, 0),
             lastError = prefs.getString(KEY_LAST_ERROR, "").orEmpty()
@@ -134,9 +147,6 @@ class ConfigStore(context: Context) : BridgeConfigProvider, SyncStatusRecorder {
 
     companion object {
         const val PREFS_NAME = "boox_kosync_bridge_prefs"
-        const val DEFAULT_PORT = 8080
-        const val MIN_PORT = 1024
-        const val MAX_PORT = 65535
 
         private const val KEY_UPSTREAM_URL = "upstream_url"
         private const val KEY_USERNAME = "username"

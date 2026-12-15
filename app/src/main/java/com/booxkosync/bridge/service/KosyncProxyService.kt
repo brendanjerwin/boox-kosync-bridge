@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.booxkosync.bridge.R
 import com.booxkosync.bridge.data.ConfigStore
+import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.BookHashCacheDb
 import com.booxkosync.bridge.onyx.OnyxBookSyncWriter
@@ -25,7 +26,7 @@ import com.booxkosync.bridge.queue.SqlitePendingUpdateStore
 import com.booxkosync.bridge.queue.UpstreamFlushWorker
 import com.booxkosync.bridge.ui.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground Service keeping the blocking `127.0.0.1` ServerSocket listener alive.
@@ -39,8 +40,10 @@ class KosyncProxyService : Service() {
     private lateinit var configStore: ConfigStore
     private lateinit var queueStore: SqlitePendingUpdateStore
     private lateinit var hashCacheDb: BookHashCacheDb
+    private lateinit var forwarder: OkHttpUpstreamForwarder
     private lateinit var proxyEngine: KosyncProxyEngine
 
+    @Volatile
     private var server: LoopbackProxyServer? = null
 
     override fun onCreate() {
@@ -48,12 +51,12 @@ class KosyncProxyService : Service() {
         ensureNotificationChannel()
 
         configStore = ConfigStore(this)
-        queueStore = SqlitePendingUpdateStore(this)
-        hashCacheDb = BookHashCacheDb(this)
+        queueStore = SqlitePendingUpdateStore.getInstance(this)
+        hashCacheDb = BookHashCacheDb.getInstance(this)
 
         val metadataStore = OnyxMetadataStore(this)
         val onyxWriter = OnyxBookSyncWriter(this, metadataStore, hashCacheDb)
-        val forwarder = OkHttpUpstreamForwarder(configStore)
+        forwarder = OkHttpUpstreamForwarder(configStore)
         val retryScheduler = UpstreamFlushWorker.createScheduler(this)
 
         proxyEngine = KosyncProxyEngine(
@@ -63,6 +66,7 @@ class KosyncProxyService : Service() {
             queueStore = queueStore,
             forwarder = forwarder,
             retryScheduler = retryScheduler,
+            baselineStore = queueStore,
             onQueueChanged = { updateNotification() }
         )
     }
@@ -87,7 +91,7 @@ class KosyncProxyService : Service() {
         val targetPort = config.listenPort
 
         // Must enter foreground immediately to satisfy Android foreground service contract.
-        enterForeground(buildNotification(targetPort, queueStore.count()))
+        enterForeground(buildNotification(targetPort.value, queueStore.count()))
         activeInstance = this
 
         if (action == ACTION_REFRESH_NOTIFICATION) {
@@ -97,7 +101,7 @@ class KosyncProxyService : Service() {
             }
         }
 
-        if (server?.isRunning == true && activePort.get() == targetPort && action != ACTION_RESTART) {
+        if (server?.isRunning == true && activePort.get() == targetPort.value && action != ACTION_RESTART) {
             updateNotification()
             return START_STICKY
         }
@@ -112,21 +116,24 @@ class KosyncProxyService : Service() {
             activeInstance = null
         }
         stopServer()
-        runCatching { queueStore.close() }
-        runCatching { hashCacheDb.close() }
+        runCatching { forwarder.close() }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startServer(port: Int) {
-        val newServer = LoopbackProxyServer(
+    private fun startServer(port: ListenPort) {
+        lateinit var newServer: LoopbackProxyServer
+        newServer = LoopbackProxyServer(
             requestedPort = port,
             requestHandler = { req -> proxyEngine.handle(req) },
             onFatalError = { err ->
+                // Ignore late errors from a superseded server instance during restart.
+                if (server !== newServer) return@LoopbackProxyServer
                 Log.e(TAG, "Loopback proxy accept loop terminated unexpectedly", err)
+                server = null
                 isRunning.set(false)
-                activePort.set(-1)
+                activePort.set(null)
                 configStore.recordError("Proxy listener stopped: ${err.message}")
                 broadcastStateChanged()
             }
@@ -134,19 +141,20 @@ class KosyncProxyService : Service() {
 
         try {
             newServer.start()
+            val boundPort = checkNotNull(newServer.actualPort) { "Started proxy server must report bound port" }
             server = newServer
             isRunning.set(true)
-            activePort.set(newServer.actualPort)
+            activePort.set(boundPort)
             configStore.setProxyEnabled(true)
-            configStore.updateQueuedCount(queueStore.count())
+            runCatching { queueStore.count() }.getOrNull()?.let { configStore.updateQueuedCount(it) }
             updateNotification()
             broadcastStateChanged()
-            Log.i(TAG, "Boox KOSync proxy listening on 127.0.0.1:${newServer.actualPort}")
+            Log.i(TAG, "Boox KOSync proxy listening on 127.0.0.1:$boundPort")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to bind loopback proxy on 127.0.0.1:$port", e)
+            Log.e(TAG, "Failed to bind loopback proxy on 127.0.0.1:${port.value}", e)
             isRunning.set(false)
-            activePort.set(-1)
-            configStore.recordError("Cannot listen on 127.0.0.1:$port: ${e.message}")
+            activePort.set(null)
+            configStore.recordError("Cannot listen on 127.0.0.1:${port.value}: ${e.message}")
             broadcastStateChanged()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -154,10 +162,11 @@ class KosyncProxyService : Service() {
     }
 
     private fun stopServer() {
-        server?.stop()
+        val existing = server
         server = null
+        existing?.stop()
         isRunning.set(false)
-        activePort.set(-1)
+        activePort.set(null)
         broadcastStateChanged()
     }
 
@@ -174,8 +183,8 @@ class KosyncProxyService : Service() {
     }
 
     private fun updateNotification() {
-        val port = activePort.get().takeIf { it > 0 } ?: configStore.getConfig().listenPort
-        val queued = runCatching { queueStore.count() }.getOrDefault(0)
+        val port = activePort.get() ?: return
+        val queued = runCatching { queueStore.count() }.getOrNull() ?: configStore.getStatus().queuedCount
         val nm = getSystemService(NotificationManager::class.java)
         nm?.notify(NOTIFICATION_ID, buildNotification(port, queued))
     }
@@ -192,9 +201,9 @@ class KosyncProxyService : Service() {
         )
 
         val statusText = if (queuedCount > 0) {
-            "Listening on 127.0.0.1:$port • $queuedCount queued"
+            resources.getQuantityString(R.plurals.notification_status_queued, queuedCount, port, queuedCount)
         } else {
-            "Listening on 127.0.0.1:$port"
+            getString(R.string.notification_status_listening, port)
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -242,7 +251,7 @@ class KosyncProxyService : Service() {
         const val ACTION_SERVICE_STATE_CHANGED = "com.booxkosync.bridge.action.SERVICE_STATE_CHANGED"
 
         val isRunning = AtomicBoolean(false)
-        val activePort = AtomicInteger(-1)
+        val activePort = AtomicReference<Int?>(null)
 
         @Volatile
         private var activeInstance: KosyncProxyService? = null
@@ -269,7 +278,7 @@ class KosyncProxyService : Service() {
             val intent = Intent(context.applicationContext, KosyncProxyService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.applicationContext.startService(intent)
+            runCatching { context.applicationContext.startService(intent) }
         }
 
         fun notifyQueueCountChanged(context: Context) {

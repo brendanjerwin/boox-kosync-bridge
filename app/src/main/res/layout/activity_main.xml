@@ -2,7 +2,6 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/eink_bg"
     android:fillViewport="true">
 
     <LinearLayout
@@ -25,7 +24,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:layout_marginBottom="12dp"
-            android:text="Local loopback KOSync proxy for Onyx Boox (zero idle polling)"
+            android:text="@string/app_subtitle"
             android:textColor="@color/eink_fg_secondary"
             android:textSize="13sp" />
 
@@ -41,7 +40,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="LOCAL PROXY LISTENER"
+                android:text="@string/section_local_proxy"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -51,7 +50,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Status: STOPPED"
+                android:text="@string/status_stopped_initial"
                 android:textColor="@color/eink_fg"
                 android:textSize="16sp"
                 android:textStyle="bold" />
@@ -61,7 +60,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Point reader app (Kobalt / KOReader) KOSync URL to: http://127.0.0.1:8080"
+                android:text="@string/reader_endpoint_hint_initial"
                 android:textColor="@color/eink_fg_secondary"
                 android:textSize="13sp" />
 
@@ -77,7 +76,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Start Proxy" />
+                    android:text="@string/btn_start_proxy" />
 
                 <Space
                     android:layout_width="8dp"
@@ -88,7 +87,7 @@
                     style="@style/EinkButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Copy URL" />
+                    android:text="@string/btn_copy_url" />
             </LinearLayout>
         </LinearLayout>
 
@@ -104,7 +103,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="SYNC STATUS &amp; QUEUE"
+                android:text="@string/section_sync_status"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -114,7 +113,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Last sync: Never"
+                android:text="@string/last_sync_never"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp" />
 
@@ -123,7 +122,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Last forwarded: None yet"
+                android:text="@string/last_forwarded_none"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp" />
 
@@ -132,7 +131,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Queued updates: 0"
+                android:text="@string/queued_updates_zero"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -142,7 +141,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Last error: None"
+                android:text="@string/last_error_none"
                 android:textColor="@color/eink_fg_secondary"
                 android:textSize="13sp" />
 
@@ -151,7 +150,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Onyx Library provider: Checking…"
+                android:text="@string/onyx_provider_checking"
                 android:textColor="@color/eink_fg_secondary"
                 android:textSize="13sp" />
 
@@ -161,7 +160,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Flush Queued Updates Now" />
+                android:text="@string/btn_flush_queue" />
         </LinearLayout>
 
         <!-- Upstream & Proxy Configuration Card -->
@@ -176,7 +175,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="CONFIGURATION"
+                android:text="@string/section_configuration"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -185,7 +184,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="Upstream KOSync Server URL"
+                android:text="@string/label_upstream_url"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -196,7 +195,8 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/bg_eink_input"
-                android:hint="https://sync.koreader.rocks or https://host/kosync-base-path"
+                android:hint="@string/hint_upstream_url"
+                android:importantForAutofill="no"
                 android:inputType="textUri|textNoSuggestions"
                 android:singleLine="true"
                 android:textColor="@color/eink_fg"
@@ -206,7 +206,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Username"
+                android:text="@string/label_username"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -216,8 +216,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
+                android:autofillHints="username"
                 android:background="@drawable/bg_eink_input"
-                android:hint="KOSync username"
+                android:hint="@string/hint_username"
                 android:inputType="textNoSuggestions"
                 android:singleLine="true"
                 android:textColor="@color/eink_fg"
@@ -227,7 +228,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="KOReader-sync Password (separate from server account password)"
+                android:text="@string/label_sync_password"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -237,8 +238,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
+                android:autofillHints="password"
                 android:background="@drawable/bg_eink_input"
-                android:hint="Enter KOReader-sync password"
+                android:hint="@string/hint_sync_password_enter"
                 android:inputType="textPassword"
                 android:singleLine="true"
                 android:textColor="@color/eink_fg"
@@ -256,7 +258,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Proxy Listen Port (127.0.0.1 only)"
+                android:text="@string/label_listen_port"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -267,7 +269,8 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/bg_eink_input"
-                android:hint="8080"
+                android:hint="@string/hint_listen_port"
+                android:importantForAutofill="no"
                 android:inputType="number"
                 android:maxLength="5"
                 android:singleLine="true"
@@ -286,7 +289,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Save &amp; Restart" />
+                    android:text="@string/btn_save_restart" />
 
                 <Space
                     android:layout_width="8dp"
@@ -298,7 +301,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Test Upstream" />
+                    android:text="@string/btn_test_upstream" />
             </LinearLayout>
 
             <TextView
@@ -324,7 +327,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="BOOX SETUP &amp; BATTERY WHITELIST (REQUIRED)"
+                android:text="@string/section_boox_setup"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -335,7 +338,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="1. All Files Access: Checking…"
+                android:text="@string/storage_status_checking"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -344,7 +347,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="Required on Android 13 to compute KOReader partial-MD5 hashes of .epub/.pdf files and match Onyx Library rows."
+                android:text="@string/storage_helper"
                 android:textColor="@color/eink_fg_secondary"
                 android:textSize="12sp" />
 
@@ -354,7 +357,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Grant All Files Access" />
+                android:text="@string/btn_grant_storage" />
 
             <!-- Step 2: Android Battery Optimization -->
             <TextView
@@ -362,7 +365,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:text="2. Android Battery Optimization: Checking…"
+                android:text="@string/battery_status_checking"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -371,7 +374,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="Exempts the loopback listener from Android Doze/Standby termination. Idle CPU and radio usage remain zero."
+                android:text="@string/battery_helper"
                 android:textColor="@color/eink_fg_secondary"
                 android:textSize="12sp" />
 
@@ -381,7 +384,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Exempt from Battery Optimization" />
+                android:text="@string/btn_battery_exempt" />
 
             <!-- Step 3: Boox Freeze & Background Settings -->
             <TextView
@@ -389,7 +392,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:text="3. Boox App Freeze &amp; Background Whitelist"
+                android:text="@string/boox_freeze_title"
                 android:textColor="@color/eink_fg"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -408,14 +411,14 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Open App Info / Boox Settings" />
+                android:text="@string/btn_open_app_info" />
 
             <CheckBox
                 android:id="@+id/chkBooxWhitelistDone"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="I have unfrozen and whitelisted this app in Boox settings"
+                android:text="@string/chk_boox_whitelist_label"
                 android:textColor="@color/eink_fg"
                 android:textSize="13sp" />
 
@@ -432,7 +435,7 @@
                     android:id="@+id/txtNotificationStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="4. Persistent Notification (Android 13+): Checking…"
+                    android:text="@string/notification_status_checking"
                     android:textColor="@color/eink_fg"
                     android:textSize="14sp"
                     android:textStyle="bold" />
@@ -443,7 +446,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="Allow Minimal Status Notification" />
+                    android:text="@string/btn_allow_notification" />
             </LinearLayout>
         </LinearLayout>
 

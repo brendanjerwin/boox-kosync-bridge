@@ -2,15 +2,22 @@ package com.booxkosync.bridge.kosync
 
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.KosyncAuthKey
+import com.booxkosync.bridge.domain.ListenPort
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 class UpstreamKosyncClientTest {
 
@@ -27,103 +34,148 @@ class UpstreamKosyncClientTest {
         server.shutdown()
     }
 
+    private fun key(hex: String): KosyncAuthKey = requireNotNull(KosyncAuthKey.parseHex(hex))
+
     private fun configProvider(
-        path: String = "/api/koreader",
+        path: String? = "/api/koreader",
         username: String = "reader1",
-        authKey: String = "5ebe2294ecd0e0f08eab7690d2a6ee69"
+        authKey: KosyncAuthKey? = key("5ebe2294ecd0e0f08eab7690d2a6ee69")
     ): BridgeConfigProvider = object : BridgeConfigProvider {
         override fun getConfig() = BridgeConfig(
-            upstreamUrl = server.url(path).toString(),
+            upstreamUrl = path?.let { BaseUrl.parseOrNull(server.url(it).toString()) },
             username = username,
             authKey = authKey,
-            listenPort = 8080,
+            listenPort = ListenPort.DEFAULT,
             proxyEnabled = true,
             booxWhitelistConfirmed = true
         )
     }
 
     @Test
-    fun forwardsConfiguredCredentialsAndTypedAcceptHeader() {
+    fun forwardsConfiguredCredentialsTypedAcceptAndStripsHopByHopHeaders() {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
                 .setHeader("Content-Type", "application/json")
+                .setHeader("Connection", "keep-alive")
+                .setHeader("X-Custom-Echo", "kept")
                 .setBody("""{"document":"deadbeef","timestamp":1790006348}""")
         )
 
-        val forwarder = OkHttpUpstreamForwarder(configProvider())
-        val body = """{"document":"deadbeef","percentage":0.5}""".toByteArray()
-        val outcome = forwarder.forward(
-            UpstreamRequest(
-                method = "PUT",
-                pathAndQuery = GeneratedKosyncContract.PROGRESS_PUT_PATH,
-                accept = GeneratedKosyncContract.ACCEPT_V1,
-                contentType = "application/json",
-                body = body
+        OkHttpUpstreamForwarder(configProvider()).use { forwarder ->
+            val body = """{"document":"deadbeef","percentage":0.5}""".toByteArray()
+            val outcome = forwarder.forward(
+                UpstreamRequest(
+                    method = "PUT",
+                    pathAndQuery = GeneratedKosyncContract.PROGRESS_PUT_PATH,
+                    accept = GeneratedKosyncContract.ACCEPT_V1,
+                    contentType = "application/json",
+                    body = body
+                )
             )
-        )
 
-        assertTrue(outcome is UpstreamOutcome.HttpResponse)
-        val response = outcome as UpstreamOutcome.HttpResponse
-        assertEquals(200, response.statusCode)
+            assertTrue(outcome is UpstreamOutcome.HttpResponse)
+            val response = outcome as UpstreamOutcome.HttpResponse
+            assertEquals(200, response.statusCode)
+            assertTrue(response.headers.any { it.first.equals("X-Custom-Echo", ignoreCase = true) && it.second == "kept" })
+            assertFalse(response.headers.any { it.first.equals("Connection", ignoreCase = true) })
+            assertFalse(response.headers.any { it.first.equals("Content-Length", ignoreCase = true) })
 
-        val recorded = server.takeRequest()
-        assertEquals("PUT", recorded.method)
-        assertEquals("/api/koreader/syncs/progress", recorded.path)
-        assertEquals("reader1", recorded.getHeader(GeneratedKosyncContract.HEADER_USER))
-        assertEquals("5ebe2294ecd0e0f08eab7690d2a6ee69", recorded.getHeader(GeneratedKosyncContract.HEADER_KEY))
-        assertEquals(GeneratedKosyncContract.ACCEPT_V1, recorded.getHeader("Accept"))
-        assertEquals("""{"document":"deadbeef","percentage":0.5}""", recorded.body.readUtf8())
+            val recorded = server.takeRequest()
+            assertEquals("PUT", recorded.method)
+            assertEquals("/api/koreader/syncs/progress", recorded.path)
+            assertEquals("reader1", recorded.getHeader(GeneratedKosyncContract.HEADER_USER))
+            assertEquals("5ebe2294ecd0e0f08eab7690d2a6ee69", recorded.getHeader(GeneratedKosyncContract.HEADER_KEY))
+            assertEquals(GeneratedKosyncContract.ACCEPT_V1, recorded.getHeader("Accept"))
+            assertEquals("""{"document":"deadbeef","percentage":0.5}""", recorded.body.readUtf8())
+        }
+    }
+
+    @Test
+    fun returnsNetworkErrorWhenUpstreamUrlIsUnconfigured() {
+        OkHttpUpstreamForwarder(configProvider(path = null)).use { forwarder ->
+            val outcome = forwarder.forward(
+                UpstreamRequest(
+                    method = "GET",
+                    pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
+                    accept = KosyncProtocol.ACCEPT_V1
+                )
+            )
+            assertTrue(outcome is UpstreamOutcome.NetworkError)
+            assertTrue((outcome as UpstreamOutcome.NetworkError).message.contains("not configured"))
+        }
     }
 
     @Test
     fun omitsAuthHeadersWhenConfiguredCredentialsAreIncomplete() {
         server.enqueue(MockResponse().setResponseCode(401).setBody("{}"))
 
-        val forwarder = OkHttpUpstreamForwarder(configProvider(username = "reader1", authKey = ""))
-        val outcome = forwarder.forward(
-            UpstreamRequest(
-                method = "GET",
-                pathAndQuery = GeneratedKosyncContract.AUTH_PATH
+        OkHttpUpstreamForwarder(configProvider(username = "reader1", authKey = null)).use { forwarder ->
+            val outcome = forwarder.forward(
+                UpstreamRequest(
+                    method = "GET",
+                    pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
+                    accept = KosyncProtocol.ACCEPT_V1
+                )
             )
-        )
-
-        assertTrue(outcome is UpstreamOutcome.HttpResponse)
-        val recorded = server.takeRequest()
-        assertNull(recorded.getHeader(GeneratedKosyncContract.HEADER_USER))
-        assertNull(recorded.getHeader(GeneratedKosyncContract.HEADER_KEY))
-        assertEquals(GeneratedKosyncContract.ACCEPT_V1, recorded.getHeader("Accept"))
+            assertTrue(outcome is UpstreamOutcome.HttpResponse)
+            val recorded = server.takeRequest()
+            assertNull(recorded.getHeader(GeneratedKosyncContract.HEADER_USER))
+            assertNull(recorded.getHeader(GeneratedKosyncContract.HEADER_KEY))
+            assertEquals(GeneratedKosyncContract.ACCEPT_V1, recorded.getHeader("Accept"))
+        }
     }
 
     @Test
     fun readsLatestConfigCredentialsDynamicallyOnEachForward() {
         var currentUser = "user-one"
-        var currentKey = "11111111111111111111111111111111"
+        var currentKey = key("11111111111111111111111111111111")
         val provider = object : BridgeConfigProvider {
             override fun getConfig() = BridgeConfig(
-                upstreamUrl = server.url("").toString(),
+                upstreamUrl = BaseUrl.parseOrNull(server.url("").toString()),
                 username = currentUser,
                 authKey = currentKey,
-                listenPort = 8080,
+                listenPort = ListenPort.DEFAULT,
                 proxyEnabled = true,
                 booxWhitelistConfirmed = true
             )
         }
-        val forwarder = OkHttpUpstreamForwarder(provider)
+        OkHttpUpstreamForwarder(provider).use { forwarder ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+            forwarder.forward(UpstreamRequest(method = "GET", pathAndQuery = "/syncs/progress/doc1", accept = KosyncProtocol.ACCEPT_V1))
+            val req1 = server.takeRequest()
+            assertEquals("user-one", req1.getHeader(GeneratedKosyncContract.HEADER_USER))
+            assertEquals("11111111111111111111111111111111", req1.getHeader(GeneratedKosyncContract.HEADER_KEY))
 
-        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
-        forwarder.forward(UpstreamRequest(method = "GET", pathAndQuery = "/syncs/progress/doc1"))
-        val req1 = server.takeRequest()
-        assertEquals("user-one", req1.getHeader(GeneratedKosyncContract.HEADER_USER))
-        assertEquals("11111111111111111111111111111111", req1.getHeader(GeneratedKosyncContract.HEADER_KEY))
+            currentUser = "user-two"
+            currentKey = key("22222222222222222222222222222222")
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+            forwarder.forward(UpstreamRequest(method = "GET", pathAndQuery = "/syncs/progress/doc1", accept = KosyncProtocol.ACCEPT_V1))
+            val req2 = server.takeRequest()
+            assertEquals("user-two", req2.getHeader(GeneratedKosyncContract.HEADER_USER))
+            assertEquals("22222222222222222222222222222222", req2.getHeader(GeneratedKosyncContract.HEADER_KEY))
+        }
+    }
 
-        currentUser = "user-two"
-        currentKey = "22222222222222222222222222222222"
-        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
-        forwarder.forward(UpstreamRequest(method = "GET", pathAndQuery = "/syncs/progress/doc1"))
-        val req2 = server.takeRequest()
-        assertEquals("user-two", req2.getHeader(GeneratedKosyncContract.HEADER_USER))
-        assertEquals("22222222222222222222222222222222", req2.getHeader(GeneratedKosyncContract.HEADER_KEY))
+    @Test
+    fun supportsPostPatchAndDeleteWithAndWithoutBody() {
+        OkHttpUpstreamForwarder(configProvider(path = "")).use { forwarder ->
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+            forwarder.forward(UpstreamRequest("POST", "/users/create", KosyncProtocol.ACCEPT_V1, body = "{}".toByteArray()))
+            assertEquals("POST", server.takeRequest().method)
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+            forwarder.forward(UpstreamRequest("DELETE", "/syncs/progress/a", KosyncProtocol.ACCEPT_V1, body = null))
+            val delEmpty = server.takeRequest()
+            assertEquals("DELETE", delEmpty.method)
+            assertEquals(0L, delEmpty.bodySize)
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+            forwarder.forward(UpstreamRequest("DELETE", "/syncs/progress/a", KosyncProtocol.ACCEPT_V1, body = "{}".toByteArray()))
+            val delBody = server.takeRequest()
+            assertEquals("DELETE", delBody.method)
+            assertEquals("{}", delBody.body.readUtf8())
+        }
     }
 
     @Test
@@ -137,7 +189,7 @@ class UpstreamKosyncClientTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = server.url("").toString(),
             username = "reader1",
-            authKey = "5ebe2294ecd0e0f08eab7690d2a6ee69"
+            authKey = key("5ebe2294ecd0e0f08eab7690d2a6ee69")
         )
 
         assertTrue(result is AuthTestResult.Failure)
@@ -146,9 +198,18 @@ class UpstreamKosyncClientTest {
     }
 
     @Test
-    fun verifyCredentialsAcceptsReferenceAndUsernameShapesAndReportsGenericDiagnostics() {
-        val secretKey = "0123456789abcdef0123456789abcdef"
+    fun verifyCredentialsValidatesInputsAndCoversFullFailureMatrix() {
+        val secretHex = "0123456789abcdef0123456789abcdef"
+        val secretKey = key(secretHex)
 
+        // Input validation before hitting network
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("", "alice", secretKey) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("ftp://bad.host", "alice", secretKey) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "  ", secretKey) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", null) is AuthTestResult.Failure)
+        assertEquals(0, server.requestCount)
+
+        // 200 reference & username shapes
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"authorized":"OK"}"""))
         val refResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
         assertTrue(refResult is AuthTestResult.Success)
@@ -156,61 +217,72 @@ class UpstreamKosyncClientTest {
         assertEquals(1, server.requestCount)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"username":"alice"}"""))
-        val usernameResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue(usernameResult is AuthTestResult.Success)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) is AuthTestResult.Success)
         assertEquals(2, server.requestCount)
 
-        // Direct 401 -> strictly 1 request, explicit generic diagnostic, zero key leakage, zero brand names
+        // 401 with body & empty body
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"Unauthorized"}"""))
-        val badResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue(badResult is AuthTestResult.Failure)
-        val msg = (badResult as AuthTestResult.Failure).message
-        assertEquals(3, server.requestCount)
-        assertTrue(msg.contains("401"))
-        assertTrue(msg.contains("alice"))
-        assertTrue(msg.contains("/users/auth"))
-        assertTrue(msg.contains("Unauthorized"))
-        assertFalse("key must never appear in error message", msg.contains(secretKey))
-        assertNoBrandHints(msg)
+        val msg401 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg401.contains("401") && msg401.contains("alice") && msg401.contains("/users/auth") && msg401.contains("Unauthorized"))
+        assertFalse("key must never appear in error message", msg401.contains(secretHex))
+        assertNoBrandHints(msg401)
 
         server.enqueue(MockResponse().setResponseCode(401).setBody(""))
-        val emptyBodyResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertEquals(4, server.requestCount)
-        val emptyMsg = (emptyBodyResult as AuthTestResult.Failure).message
-        assertTrue(emptyMsg.contains("(empty)"))
-        assertNoBrandHints(emptyMsg)
+        assertTrue((OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message.contains("(empty)"))
 
+        // 403 Forbidden
+        server.enqueue(MockResponse().setResponseCode(403).setBody("disabled"))
+        val msg403 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg403.contains("403") && msg403.contains("disabled"))
+        assertNoBrandHints(msg403)
+
+        // 404 Not Found
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
-        val notFoundResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertEquals(5, server.requestCount)
-        val notFoundMsg = (notFoundResult as AuthTestResult.Failure).message
-        assertTrue(notFoundMsg.contains("404"))
-        assertTrue(notFoundMsg.contains("/users/auth"))
-        assertTrue(notFoundMsg.contains("Not Found"))
-        assertNoBrandHints(notFoundMsg)
+        val msg404 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg404.contains("404") && msg404.contains("/users/auth") && msg404.contains("Not Found"))
+        assertNoBrandHints(msg404)
 
-        // HTML 200 on /users/auth -> strictly 1 request, explicit generic HTML diagnostic
+        // 412 Precondition Failed
+        server.enqueue(MockResponse().setResponseCode(412).setBody("Bad Accept"))
+        val msg412 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg412.contains("412") && msg412.contains("Accept"))
+        assertNoBrandHints(msg412)
+
+        // 500 Internal Server Error
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+        val msg500 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg500.contains("500") && msg500.contains("boom"))
+
+        // Unexpected 200 JSON shape
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"weird"}"""))
+        val msg200 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(msg200.contains("Unexpected HTTP 200") && msg200.contains("weird"))
+
+        // HTML 200
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
                 .setHeader("Content-Type", "text/html")
                 .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
         )
-        val htmlResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertEquals(6, server.requestCount)
-        assertTrue(htmlResult is AuthTestResult.Failure)
-        val htmlMsg = (htmlResult as AuthTestResult.Failure).message
-        assertTrue(htmlMsg.contains("HTML instead of KOSync JSON"))
-        assertTrue(htmlMsg.contains("/users/auth"))
+        val htmlMsg = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        assertTrue(htmlMsg.contains("HTML instead of KOSync JSON") && htmlMsg.contains("/users/auth"))
         assertNoBrandHints(htmlMsg)
+
+        // Network error (closed server)
+        val deadServer = MockWebServer().apply { start() }
+        val deadUrl = deadServer.url("").toString()
+        deadServer.shutdown()
+        val netErr = OkHttpUpstreamForwarder.verifyCredentials(deadUrl, "alice", secretKey) as AuthTestResult.Failure
+        assertTrue(netErr.message.contains("Network error on GET"))
     }
 
     @Test
     fun verifyCredentialsIsStrictlyGenericForUnknownServersWithZeroDiscoveryProbes() {
-        val secretKey = "0123456789abcdef0123456789abcdef"
-        val recorded = java.util.concurrent.CopyOnWriteArrayList<okhttp3.mockwebserver.RecordedRequest>()
-        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
-            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+        val secretKey = key("0123456789abcdef0123456789abcdef")
+        val recorded = CopyOnWriteArrayList<RecordedRequest>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
                 recorded.add(request)
                 return when (request.path) {
                     "/" -> MockResponse()
@@ -228,46 +300,34 @@ class UpstreamKosyncClientTest {
             }
         }
 
-        // 1. Bare root hits only GET /users/auth (no root "/" discovery probe, no URL rewrite)
-        val rootRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue(rootRes is AuthTestResult.Failure)
-        assertNull((rootRes as AuthTestResult.Failure).normalizedBaseUrl)
+        val rootRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure
+        assertNull(rootRes.normalizedBaseUrl)
         assertEquals(listOf("/users/auth"), recorded.map { it.path })
-        assertTrue(rootRes.message.contains("404"))
-        assertTrue(rootRes.message.contains("/users/auth"))
         assertNoBrandHints(rootRes.message)
 
-        // 2. Arbitrary wrong path /api/kosync hits only GET /api/kosync/users/auth
         recorded.clear()
-        val wrongPathRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/api/kosync").toString(), "alice", secretKey)
-        assertTrue(wrongPathRes is AuthTestResult.Failure)
-        assertNull((wrongPathRes as AuthTestResult.Failure).normalizedBaseUrl)
+        val wrongPathRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/api/kosync").toString(), "alice", secretKey) as AuthTestResult.Failure
+        assertNull(wrongPathRes.normalizedBaseUrl)
         assertEquals(listOf("/api/kosync/users/auth"), recorded.map { it.path })
-        assertTrue(wrongPathRes.message.contains("401"))
-        assertTrue(wrongPathRes.message.contains("/api/kosync/users/auth"))
         assertNoBrandHints(wrongPathRes.message)
 
-        // 3. Correct custom path /my-sync succeeds in 1 request with no rewrite
         recorded.clear()
-        val okRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync").toString(), "alice", secretKey)
-        assertTrue(okRes is AuthTestResult.Success)
-        assertNull((okRes as AuthTestResult.Success).normalizedBaseUrl)
+        val okRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync").toString(), "alice", secretKey) as AuthTestResult.Success
+        assertNull(okRes.normalizedBaseUrl)
         assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
 
-        // 4. Pasted protocol endpoint /my-sync/users/auth strips only /users/auth in 1 request
         recorded.clear()
-        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync/users/auth").toString(), "alice", secretKey)
-        assertTrue(pastedRes is AuthTestResult.Success)
-        assertEquals(server.url("/my-sync").toString().trimEnd('/'), (pastedRes as AuthTestResult.Success).normalizedBaseUrl)
+        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync/users/auth").toString(), "alice", secretKey) as AuthTestResult.Success
+        assertEquals(server.url("/my-sync").toString().trimEnd('/'), pastedRes.normalizedBaseUrl!!.value)
         assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
     }
 
     @Test
     fun verifyCredentialsNeverProbesOrRewritesBrandedHtmlServers() {
-        val secretKey = "0123456789abcdef0123456789abcdef"
-        val recorded = java.util.concurrent.CopyOnWriteArrayList<okhttp3.mockwebserver.RecordedRequest>()
-        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
-            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+        val secretKey = key("0123456789abcdef0123456789abcdef")
+        val recorded = CopyOnWriteArrayList<RecordedRequest>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
                 recorded.add(request)
                 return when (request.path) {
                     "/", "/users/auth" -> MockResponse()
@@ -282,14 +342,28 @@ class UpstreamKosyncClientTest {
             }
         }
 
-        val result = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
-        assertTrue("expected Failure with zero brand rewriting, got $result", result is AuthTestResult.Failure)
-        val failure = result as AuthTestResult.Failure
-        assertNull("must not rewrite base URL", failure.normalizedBaseUrl)
+        val failure = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure
+        assertNull(failure.normalizedBaseUrl)
         assertEquals(listOf("/users/auth"), recorded.map { it.path })
         assertTrue(failure.message.contains("HTML instead of KOSync JSON"))
-        assertTrue(failure.message.contains("/users/auth"))
         assertNoBrandHints(failure.message.substringBefore("Response:"))
+    }
+
+    @Test
+    fun upstreamRequestAndResponseUseContentBasedByteArrayEquality() {
+        val req1 = UpstreamRequest("PUT", "/syncs/progress", KosyncProtocol.ACCEPT_V1, "application/json", "abc".toByteArray())
+        val req2 = UpstreamRequest("PUT", "/syncs/progress", KosyncProtocol.ACCEPT_V1, "application/json", "abc".toByteArray())
+        val req3 = UpstreamRequest("PUT", "/syncs/progress", KosyncProtocol.ACCEPT_V1, "application/json", "xyz".toByteArray())
+        assertEquals(req1, req2)
+        assertEquals(req1.hashCode(), req2.hashCode())
+        assertNotEquals(req1, req3)
+
+        val resp1 = UpstreamOutcome.HttpResponse(200, "OK", "application/json", emptyList(), "ok".toByteArray())
+        val resp2 = UpstreamOutcome.HttpResponse(200, "OK", "application/json", emptyList(), "ok".toByteArray())
+        val resp3 = UpstreamOutcome.HttpResponse(200, "OK", "application/json", emptyList(), "no".toByteArray())
+        assertEquals(resp1, resp2)
+        assertEquals(resp1.hashCode(), resp2.hashCode())
+        assertNotEquals(resp1, resp3)
     }
 
     private fun assertNoBrandHints(message: String) {

@@ -2,11 +2,16 @@ package com.booxkosync.bridge.kosync
 
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.BaseUrlParseResult
+import com.booxkosync.bridge.domain.HttpStatus
+import com.booxkosync.bridge.domain.KosyncAuthKey
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -26,10 +31,29 @@ import java.util.concurrent.TimeUnit
 data class UpstreamRequest(
     val method: String,
     val pathAndQuery: String,
-    val accept: String = KosyncProtocol.ACCEPT_V1,
+    val accept: String,
     val contentType: String? = null,
     val body: ByteArray? = null
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is UpstreamRequest) return false
+        return method == other.method &&
+            pathAndQuery == other.pathAndQuery &&
+            accept == other.accept &&
+            contentType == other.contentType &&
+            body.contentEquals(other.body)
+    }
+
+    override fun hashCode(): Int {
+        var result = method.hashCode()
+        result = 31 * result + pathAndQuery.hashCode()
+        result = 31 * result + accept.hashCode()
+        result = 31 * result + (contentType?.hashCode() ?: 0)
+        result = 31 * result + (body?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 sealed class UpstreamOutcome {
     data class HttpResponse(
@@ -38,7 +62,26 @@ sealed class UpstreamOutcome {
         val contentType: String?,
         val headers: List<Pair<String, String>>,
         val body: ByteArray
-    ) : UpstreamOutcome()
+    ) : UpstreamOutcome() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is HttpResponse) return false
+            return statusCode == other.statusCode &&
+                statusMessage == other.statusMessage &&
+                contentType == other.contentType &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+        }
+
+        override fun hashCode(): Int {
+            var result = statusCode
+            result = 31 * result + statusMessage.hashCode()
+            result = 31 * result + (contentType?.hashCode() ?: 0)
+            result = 31 * result + headers.hashCode()
+            result = 31 * result + body.contentHashCode()
+            return result
+        }
+    }
 
     data class NetworkError(
         val message: String,
@@ -50,13 +93,13 @@ sealed class AuthTestResult {
     data class Success(
         val detail: String,
         /** Non-null only when protocol-level normalization stripped a pasted KOSync endpoint suffix. */
-        val normalizedBaseUrl: String? = null
+        val normalizedBaseUrl: BaseUrl? = null
     ) : AuthTestResult()
 
     data class Failure(
         val message: String,
         /** Non-null only when protocol-level normalization stripped a pasted KOSync endpoint suffix. */
-        val normalizedBaseUrl: String? = null
+        val normalizedBaseUrl: BaseUrl? = null
     ) : AuthTestResult()
 }
 
@@ -67,33 +110,24 @@ interface UpstreamForwarder {
 /**
  * File-private wire credentials type.
  *
- * Because this class is `private` to `UpstreamKosyncClient.kt`, no sync path
- * anywhere in the app can instantiate ad-hoc credentials or invoke the
- * transport with presented headers. Sync traffic obtains credentials solely
- * inside [OkHttpUpstreamForwarder.forward] from [BridgeConfigProvider]; the
- * settings Test button uses [OkHttpUpstreamForwarder.verifyCredentials], which
- * calls the exact same private [execute] request builder for GET /users/auth
- * only.
+ * Because this class is `private` to `UpstreamKosyncClient.kt` and requires a
+ * validated [KosyncAuthKey], no sync path anywhere in the app can instantiate
+ * ad-hoc credentials, pass presented headers, or pass a plaintext password
+ * where an MD5 key is required.
  */
 private class WireCredentials private constructor(
     val username: String,
-    val authKey: String
+    val authKey: KosyncAuthKey
 ) {
     companion object {
         fun fromConfig(config: BridgeConfig): WireCredentials? {
-            return if (config.username.isNotBlank() && config.authKey.isNotBlank()) {
-                WireCredentials(config.username, config.authKey)
-            } else {
-                null
-            }
+            val key = config.authKey ?: return null
+            return if (config.username.isNotBlank()) WireCredentials(config.username, key) else null
         }
 
-        fun forAuthTest(username: String, authKey: String): WireCredentials? {
-            return if (username.isNotBlank() && authKey.isNotBlank()) {
-                WireCredentials(username, authKey)
-            } else {
-                null
-            }
+        fun forAuthTest(username: String, authKey: KosyncAuthKey?): WireCredentials? {
+            if (authKey == null || username.isBlank()) return null
+            return WireCredentials(username, authKey)
         }
     }
 }
@@ -102,28 +136,40 @@ private class WireCredentials private constructor(
  * OkHttp-backed upstream KOSync transport.
  *
  * Structural guarantees (see POSTMORTEM.md):
- * - Reads upstream base URL and credentials exclusively from [configProvider]
+ * - Reads upstream [BaseUrl] and [KosyncAuthKey] exclusively from [configProvider]
  *   on every [forward] call — callers cannot inject credentials or arbitrary
  *   headers into [UpstreamRequest].
  * - [verifyCredentials] routes through the exact same private [execute] helper
  *   as [forward], so the Test button and sync paths cannot diverge on URL
  *   joining, generated auth header names, Accept header, or redirect policy.
  * - Never follows HTTP redirects (prevents credential leakage to redirect targets).
- * - Short idle connection pool TTL so sockets close promptly after a sync burst.
+ * - Implements [Closeable] so owners (service / WorkManager worker) cleanly
+ *   evict idle connections and shut down the OkHttp dispatcher executor.
  */
 class OkHttpUpstreamForwarder(
     private val configProvider: BridgeConfigProvider,
-    private val client: OkHttpClient = defaultClient()
-) : UpstreamForwarder {
+    client: OkHttpClient? = null
+) : UpstreamForwarder, Closeable {
+
+    private val ownsClient: Boolean = client == null
+    private val client: OkHttpClient = client ?: defaultClient()
 
     override fun forward(request: UpstreamRequest): UpstreamOutcome {
         val config = configProvider.getConfig()
+        val baseUrl = config.upstreamUrl
+            ?: return UpstreamOutcome.NetworkError("Upstream KOSync URL is not configured")
         return execute(
             client = client,
-            baseUrl = config.upstreamUrl,
+            baseUrl = baseUrl,
             request = request,
             auth = WireCredentials.fromConfig(config)
         )
+    }
+
+    override fun close() {
+        if (ownsClient) {
+            shutdownClient(client)
+        }
     }
 
     companion object {
@@ -140,55 +186,65 @@ class OkHttpUpstreamForwarder(
         )
 
         /**
-         * Verifies candidate upstream URL + KOSync credentials via a single
+         * Verifies candidate upstream URL + typed [KosyncAuthKey] via a single
          * `GET <normalizedBaseUrl>/users/auth` request.
          *
          * Routes through the exact same private [execute] builder used by
          * [OkHttpUpstreamForwarder.forward] so Test and sync paths cannot
          * diverge. Strictly generic: performs zero server-brand discovery
          * probes and never rewrites arbitrary base URLs (only strips pasted
-         * KOSync protocol endpoint suffixes via [KosyncProtocol.normalizeBaseUrl]).
-         * Failures always include the exact URL hit, status code, and a response
-         * snippet (never the auth key) so a wrong base URL is self-evident.
+         * KOSync protocol endpoint suffixes via [BaseUrl.parse]).
          */
         fun verifyCredentials(
             baseUrl: String,
             username: String,
-            authKey: String,
-            client: OkHttpClient = defaultClient()
+            authKey: KosyncAuthKey?,
+            client: OkHttpClient? = null
         ): AuthTestResult {
-            if (baseUrl.isBlank()) return AuthTestResult.Failure("Upstream URL is empty")
-            if (username.isBlank()) return AuthTestResult.Failure("Username is empty")
-            if (authKey.isBlank()) return AuthTestResult.Failure("KOReader-sync password is not set")
+            val parsedUrl = when (val parsed = BaseUrl.parse(baseUrl)) {
+                is BaseUrlParseResult.Empty -> return AuthTestResult.Failure("Upstream URL is empty")
+                is BaseUrlParseResult.Invalid -> return AuthTestResult.Failure(parsed.reason)
+                is BaseUrlParseResult.Valid -> parsed
+            }
+            val cleanUser = username.trim()
+            if (cleanUser.isEmpty()) return AuthTestResult.Failure("Username is empty")
+            if (authKey == null) return AuthTestResult.Failure("KOReader-sync password is not set")
 
-            val credentials = WireCredentials.forAuthTest(username, authKey)
+            val credentials = WireCredentials.forAuthTest(cleanUser, authKey)
                 ?: return AuthTestResult.Failure("Username and KOReader-sync password are required")
 
-            val rawTrimmed = baseUrl.trim().trimEnd('/')
-            val normalized = KosyncProtocol.normalizeBaseUrl(baseUrl)
-            val normalizedChanged = normalized.isNotEmpty() && normalized != rawTrimmed
+            val normalized = parsedUrl.url
+            val normalizedChanged = parsedUrl.wasNormalized
 
-            val outcome = execute(
-                client = client,
-                baseUrl = normalized,
-                request = UpstreamRequest(
-                    method = "GET",
-                    pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
-                    accept = KosyncProtocol.acceptHeader(null)
-                ),
-                auth = credentials
-            )
+            val ownsTransientClient = client == null
+            val activeClient = client ?: defaultClient()
+            val outcome = try {
+                execute(
+                    client = activeClient,
+                    baseUrl = normalized,
+                    request = UpstreamRequest(
+                        method = "GET",
+                        pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
+                        accept = KosyncProtocol.acceptHeader(null)
+                    ),
+                    auth = credentials
+                )
+            } finally {
+                if (ownsTransientClient) {
+                    shutdownClient(activeClient)
+                }
+            }
 
             if (outcome is UpstreamOutcome.HttpResponse &&
                 KosyncProtocol.isAuthResponseValid(
                     outcome.statusCode,
                     outcome.body.toString(Charsets.UTF_8),
-                    username
+                    cleanUser
                 )
             ) {
                 return AuthTestResult.Success(
                     detail = if (normalizedChanged) {
-                        "Authenticated (HTTP 200) — normalized base URL to $normalized"
+                        "Authenticated (HTTP 200) — normalized base URL to ${normalized.value}"
                     } else {
                         "Authenticated (HTTP 200)"
                     },
@@ -197,27 +253,17 @@ class OkHttpUpstreamForwarder(
             }
 
             return AuthTestResult.Failure(
-                message = formatAuthFailure(normalized, username, outcome),
+                message = formatAuthFailure(normalized, cleanUser, outcome),
                 normalizedBaseUrl = normalized.takeIf { normalizedChanged }
             )
         }
 
         private fun formatAuthFailure(
-            baseUrl: String,
+            baseUrl: BaseUrl,
             username: String,
             outcome: UpstreamOutcome
         ): String {
-            // Full URL actually hit — included in failure messages so a wrong
-            // base URL or rejected credential pair is self-evident on-device.
-            // The auth key is never included in any message.
-            val fullUrl = try {
-                KosyncProtocol.buildUpstreamUrl(
-                    KosyncProtocol.normalizeBaseUrl(baseUrl),
-                    GeneratedKosyncContract.AUTH_PATH
-                )
-            } catch (_: Exception) {
-                "$baseUrl${GeneratedKosyncContract.AUTH_PATH}"
-            }
+            val fullUrl = KosyncProtocol.buildUpstreamUrl(baseUrl, GeneratedKosyncContract.AUTH_PATH)
 
             return when (outcome) {
                 is UpstreamOutcome.NetworkError -> "Network error on GET $fullUrl: ${outcome.message}"
@@ -258,20 +304,11 @@ class OkHttpUpstreamForwarder(
 
         private fun execute(
             client: OkHttpClient,
-            baseUrl: String,
+            baseUrl: BaseUrl,
             request: UpstreamRequest,
             auth: WireCredentials?
         ): UpstreamOutcome {
-            val cleanBase = KosyncProtocol.normalizeBaseUrl(baseUrl)
-            if (cleanBase.isEmpty()) {
-                return UpstreamOutcome.NetworkError("Upstream KOSync URL is not configured")
-            }
-
-            val fullUrl = try {
-                KosyncProtocol.buildUpstreamUrl(cleanBase, request.pathAndQuery)
-            } catch (e: Exception) {
-                return UpstreamOutcome.NetworkError("Invalid upstream URL: ${e.message}", e)
-            }
+            val fullUrl = KosyncProtocol.buildUpstreamUrl(baseUrl, request.pathAndQuery)
 
             val builder = try {
                 Request.Builder().url(fullUrl)
@@ -288,7 +325,7 @@ class OkHttpUpstreamForwarder(
             // written onto an outbound HTTP request.
             if (auth != null) {
                 builder.header(GeneratedKosyncContract.HEADER_USER, auth.username)
-                builder.header(GeneratedKosyncContract.HEADER_KEY, auth.authKey)
+                builder.header(GeneratedKosyncContract.HEADER_KEY, auth.authKey.hex)
             }
 
             val method = request.method.uppercase()
@@ -323,7 +360,7 @@ class OkHttpUpstreamForwarder(
                     }
                     UpstreamOutcome.HttpResponse(
                         statusCode = response.code,
-                        statusMessage = response.message.ifBlank { defaultReasonPhrase(response.code) },
+                        statusMessage = response.message.ifBlank { HttpStatus.reasonPhrase(response.code) },
                         contentType = response.header("Content-Type"),
                         headers = outHeaders,
                         body = bodyBytes
@@ -345,24 +382,9 @@ class OkHttpUpstreamForwarder(
             .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
             .build()
 
-        fun defaultReasonPhrase(code: Int): String = when (code) {
-            200 -> "OK"
-            201 -> "Created"
-            204 -> "No Content"
-            301 -> "Moved Permanently"
-            302 -> "Found"
-            400 -> "Bad Request"
-            401 -> "Unauthorized"
-            403 -> "Forbidden"
-            404 -> "Not Found"
-            405 -> "Method Not Allowed"
-            412 -> "Precondition Failed"
-            429 -> "Too Many Requests"
-            500 -> "Internal Server Error"
-            502 -> "Bad Gateway"
-            503 -> "Service Unavailable"
-            504 -> "Gateway Timeout"
-            else -> "Status"
+        internal fun shutdownClient(client: OkHttpClient) {
+            runCatching { client.connectionPool.evictAll() }
+            runCatching { client.dispatcher.executorService.shutdown() }
         }
     }
 }

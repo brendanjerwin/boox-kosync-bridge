@@ -1,6 +1,11 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    jacoco
+}
+
+jacoco {
+    toolVersion = "0.8.12"
 }
 
 val tagVersionName = System.getenv("GITHUB_REF_NAME")
@@ -72,7 +77,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
         unitTests.all { testTask ->
+            testTask.extensions.configure(org.gradle.testing.jacoco.plugins.JacocoTaskExtension::class.java) {
+                isIncludeNoLocationClasses = true
+                excludes = listOf("jdk.internal.*")
+            }
             testTask.addTestListener(object : org.gradle.api.tasks.testing.TestListener {
                 override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
                 override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
@@ -114,11 +124,11 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.13")
 }
 
 // Opt-in live verification harness against a self-hosted Grimmory instance.
@@ -133,5 +143,35 @@ tasks.register<JavaExec>("runLiveGrimmoryHarness") {
         layout.buildDirectory.dir("tmp/kotlin-classes/debugUnitTest"),
         layout.buildDirectory.dir("tmp/kotlin-classes/debug"),
         configurations.getByName("debugUnitTestRuntimeClasspath")
+    )
+}
+
+tasks.register<JacocoReport>("jacocoTestReport") {
+    group = "verification"
+    description = "Generates JaCoCo XML and HTML unit-test coverage reports for debug."
+    dependsOn("testDebugUnitTest")
+
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
+
+    val excludes = listOf(
+        "**/R.class",
+        "**/R$*.class",
+        "**/BuildConfig.*",
+        "**/Manifest*.*"
+    )
+    classDirectories.setFrom(
+        files(
+            fileTree(layout.buildDirectory.dir("tmp/kotlin-classes/debug")) { exclude(excludes) },
+            fileTree(layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes")) { exclude(excludes) }
+        )
+    )
+    sourceDirectories.setFrom(files("src/main/java"))
+    executionData.setFrom(
+        fileTree(layout.buildDirectory) {
+            include("jacoco/testDebugUnitTest.exec", "outputs/unit_test_code_coverage/debugUnitTest/testDebugUnitTest.exec")
+        }
     )
 }

@@ -1,15 +1,24 @@
 package com.booxkosync.bridge.kosync
 
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.BaseUrlParseResult
+import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.DeviceId
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
+import com.booxkosync.bridge.domain.OnyxReadingStatus
+import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.WireBookHash
 import org.json.JSONObject
-import java.math.BigDecimal
 
 /**
  * Standard KOSync wire protocol helpers and percentage-to-Onyx mapping.
  *
  * All counterparty wire constants (paths, headers, Accept value, auth/create/
- * healthcheck body shapes, progress DTO field names) alias [GeneratedKosyncContract],
- * which is deterministically generated from pinned Grimmory, KOReader,
- * koreader-sync-server, and Kobalt sources (`tools/generate_contract.py`).
+ * healthcheck/no-progress body shapes, progress DTO field names) alias
+ * [GeneratedKosyncContract], which is deterministically generated from pinned
+ * Grimmory, KOReader, koreader-sync-server, and Kobalt sources
+ * (`tools/generate_contract.py`).
  */
 object KosyncProtocol {
 
@@ -20,111 +29,103 @@ object KosyncProtocol {
     const val CONTENT_TYPE_JSON = "application/json; charset=utf-8"
 
     private const val BOOK_HASH_PLACEHOLDER = "{bookHash}"
-    private val PROGRESS_GET_PREFIX: String =
-        GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE.substringBefore(BOOK_HASH_PLACEHOLDER)
-    private val PROGRESS_GET_SUFFIX: String =
-        GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE.substringAfter(BOOK_HASH_PLACEHOLDER)
 
-    // Safe single path segment for a KOSync document hash (rejects traversal,
-    // slashes, query/fragment delimiters, whitespace, and control chars).
-    private val SAFE_DOCUMENT_ID_REGEX = Regex("""^[A-Za-z0-9_.-]+$""")
+    /**
+     * Builds a properly escaped `{"message": "..."}` JSON body via [JSONObject].
+     * Single source of truth for local error/status JSON bodies (prevents
+     * hand-concatenated JSON syntax errors on quotes, backslashes, or newlines).
+     */
+    fun jsonMessage(message: String): String =
+        JSONObject().put("message", message).toString()
 
     /**
      * The single Accept-header rule for upstream requests: carry the local
      * client's Accept when it sent one, otherwise the KOSync v1 default.
-     * Every upstream path (Test, engine, flusher) resolves Accept here —
-     * the transport deliberately does not guess (v0.1.0's forwarder had a
-     * second, hand-written path-matching fallback for this).
      */
-    fun acceptHeader(presented: String?): String {
-        return presented?.takeIf { it.isNotBlank() } ?: ACCEPT_V1
-    }
+    fun acceptHeader(presented: String?): String =
+        presented?.takeIf { it.isNotBlank() } ?: ACCEPT_V1
+
+    /** Single classification rule for transient upstream HTTP statuses eligible for backoff retry. */
+    fun isRetryableUpstreamStatus(statusCode: Int): Boolean =
+        statusCode == 429 || statusCode >= 500
+
+    /** Single classification rule for upstream credential/sync-enabled rejection statuses. */
+    fun isAuthRejectedStatus(statusCode: Int): Boolean =
+        statusCode == 401 || statusCode == 403
 
     /**
      * Success body for the LOCAL /users/auth endpoint.
      *
-     * The proxy accepts ANY credentials from local clients (see the security
-     * note on KosyncProxyEngine and LoopbackProxyServer): the listener binds
-     * 127.0.0.1 only, on a single-user device, so the presented pair is never
-     * validated and never forwarded upstream. The body carries both shapes
-     * KOSync clients accept (extracted into [GeneratedKosyncContract]): the
-     * reference server's `{"authorized":"OK"}` and Grimmory's `{"username":...}`.
-     * Never echoes configured upstream credentials — only what the local
-     * client presented (or empty string if omitted).
+     * The proxy accepts ANY credentials from local clients (loopback 127.0.0.1
+     * only, single-user device). Carries both reference (`{"authorized":"OK"}`)
+     * and username (`{"username":...}`) shapes extracted into [GeneratedKosyncContract].
+     * Never echoes configured upstream credentials.
      */
     fun localAuthSuccessBody(presentedUsername: String?): String {
-        val obj = JSONObject()
-        obj.put(GeneratedKosyncContract.AUTH_OK_FIELD, GeneratedKosyncContract.AUTH_OK_VALUE)
-        obj.put(GeneratedKosyncContract.AUTH_USER_FIELD, presentedUsername?.takeIf { it.isNotBlank() } ?: "")
-        return obj.toString()
+        return JSONObject()
+            .put(GeneratedKosyncContract.AUTH_OK_FIELD, GeneratedKosyncContract.AUTH_OK_VALUE)
+            .put(GeneratedKosyncContract.AUTH_USER_FIELD, presentedUsername?.takeIf { it.isNotBlank() } ?: "")
+            .toString()
     }
 
-    /**
-     * Success body for the LOCAL /users/create endpoint (answered locally for
-     * the same accept-any reason as /users/auth; nothing is created and
-     * nothing is forwarded — Grimmory has registration disabled).
-     */
+    /** Success body for the LOCAL /users/create endpoint (never forwarded upstream). */
     fun localCreateSuccessBody(username: String?): String {
-        val obj = JSONObject()
-        obj.put(GeneratedKosyncContract.AUTH_USER_FIELD, username?.takeIf { it.isNotBlank() } ?: "")
-        return obj.toString()
+        return JSONObject()
+            .put(GeneratedKosyncContract.AUTH_USER_FIELD, username?.takeIf { it.isNotBlank() } ?: "")
+            .toString()
     }
 
     /** Success body for the LOCAL /healthcheck endpoint. */
     fun localHealthcheckBody(): String {
-        val obj = JSONObject()
-        obj.put(
-            GeneratedKosyncContract.HEALTHCHECK_STATE_FIELD,
-            GeneratedKosyncContract.HEALTHCHECK_STATE_VALUE
-        )
-        return obj.toString()
+        return JSONObject()
+            .put(GeneratedKosyncContract.HEALTHCHECK_STATE_FIELD, GeneratedKosyncContract.HEALTHCHECK_STATE_VALUE)
+            .toString()
     }
 
     /** True when a cleaned route path is the KOSync auth-check route. */
-    fun isUsersAuthRoute(cleanPath: String): Boolean {
-        return cleanPath == GeneratedKosyncContract.AUTH_PATH ||
+    fun isUsersAuthRoute(cleanPath: String): Boolean =
+        cleanPath == GeneratedKosyncContract.AUTH_PATH ||
             cleanPath.endsWith(GeneratedKosyncContract.AUTH_PATH)
-    }
 
     /** True when a cleaned route path is the KOSync user-create route. */
-    fun isUsersCreateRoute(cleanPath: String): Boolean {
-        return cleanPath == GeneratedKosyncContract.CREATE_PATH ||
+    fun isUsersCreateRoute(cleanPath: String): Boolean =
+        cleanPath == GeneratedKosyncContract.CREATE_PATH ||
             cleanPath.endsWith(GeneratedKosyncContract.CREATE_PATH)
-    }
 
     /** True when a cleaned route path is the KOSync healthcheck route. */
-    fun isHealthcheckRoute(cleanPath: String): Boolean {
-        return cleanPath == GeneratedKosyncContract.HEALTHCHECK_PATH ||
+    fun isHealthcheckRoute(cleanPath: String): Boolean =
+        cleanPath == GeneratedKosyncContract.HEALTHCHECK_PATH ||
             cleanPath.endsWith(GeneratedKosyncContract.HEALTHCHECK_PATH)
-    }
-
-    const val DEFAULT_FINISH_THRESHOLD = 0.995
-    const val STATUS_UNOPENED = 0
-    const val STATUS_READING = 1
-    const val STATUS_FINISHED = 2
 
     data class ProgressPayload(
-        val document: String,
+        val document: BookHash,
         val progress: String?,
-        val percentage: Double?,
+        val percentage: ProgressFraction?,
         val device: String?,
-        val deviceId: String?,
-        val timestampSeconds: Long?
+        val deviceId: DeviceId?,
+        val timestamp: EpochSeconds?
     )
 
     data class OnyxProgressMapping(
-        val readingStatus: Int,
+        val readingStatus: OnyxReadingStatus,
         val progressText: String,
-        val lastAccessMs: Long
+        /** Authoritative event timestamp, or `null` when unknown (e.g. timestamp-less GET). Never fabricated. */
+        val lastAccess: EpochMillis?
     )
 
     /**
-     * Parses a KOSync progress JSON body (from PUT /syncs/progress or GET /syncs/progress/:doc).
-     * Returns null for empty bodies, empty objects `{}`, arrays `[]`, or malformed JSON.
+     * Parses a KOSync progress JSON body (from `PUT /syncs/progress` or
+     * `GET /syncs/progress/{bookHash}`).
+     *
+     * No silent defaults ("Defaults are never the right answer"): missing,
+     * null, non-numeric, non-finite, or out-of-range percentages produce
+     * `percentage = null` — NEVER `0.0`. Returns `null` for empty bodies,
+     * empty objects (`{}` / [GeneratedKosyncContract.NO_PROGRESS_BODY]),
+     * arrays `[]`, malformed JSON, or invalid/missing document hashes.
      */
-    fun parseProgressPayload(jsonText: String, fallbackDocument: String? = null): ProgressPayload? {
+    fun parseProgressPayload(jsonText: String, fallbackDocument: BookHash? = null): ProgressPayload? {
         val trimmed = jsonText.trim()
-        if (trimmed.isEmpty() || trimmed == "{}" || trimmed.startsWith("[")) {
+        if (trimmed.isEmpty() || trimmed == GeneratedKosyncContract.NO_PROGRESS_BODY || trimmed.startsWith("[")) {
             return null
         }
 
@@ -134,57 +135,16 @@ object KosyncProtocol {
             return null
         }
 
-        val rawDoc = if (!obj.isNull(GeneratedKosyncContract.FIELD_DOCUMENT)) {
-            obj.optString(GeneratedKosyncContract.FIELD_DOCUMENT, "")
-        } else {
-            ""
-        }
-        val document = rawDoc.trim().ifEmpty { fallbackDocument?.trim().orEmpty() }.lowercase()
-        if (document.isEmpty()) {
-            return null
-        }
+        val rawDoc = obj.optNonEmptyString(GeneratedKosyncContract.FIELD_DOCUMENT)
+        val document = BookHash.parse(rawDoc) ?: fallbackDocument ?: return null
 
-        val percentage: Double? = if (!obj.isNull(GeneratedKosyncContract.FIELD_PERCENTAGE) && obj.has(GeneratedKosyncContract.FIELD_PERCENTAGE)) {
-            val raw = obj.opt(GeneratedKosyncContract.FIELD_PERCENTAGE)
-            val parsed = when (raw) {
-                is Number -> raw.toDouble()
-                is String -> raw.toDoubleOrNull()
-                else -> null
-            }
-            parsed?.takeIf { it.isFinite() && it >= 0.0 && it <= 1.0 }
-        } else {
-            null
-        }
-
-        val progress = if (!obj.isNull(GeneratedKosyncContract.FIELD_PROGRESS) && obj.has(GeneratedKosyncContract.FIELD_PROGRESS)) {
-            obj.optString(GeneratedKosyncContract.FIELD_PROGRESS).takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-
-        val device = if (!obj.isNull(GeneratedKosyncContract.FIELD_DEVICE) && obj.has(GeneratedKosyncContract.FIELD_DEVICE)) {
-            obj.optString(GeneratedKosyncContract.FIELD_DEVICE).takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-
-        val deviceId = if (!obj.isNull(GeneratedKosyncContract.FIELD_DEVICE_ID) && obj.has(GeneratedKosyncContract.FIELD_DEVICE_ID)) {
-            obj.optString(GeneratedKosyncContract.FIELD_DEVICE_ID).takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-
-        val timestampSeconds: Long? = if (!obj.isNull(GeneratedKosyncContract.FIELD_TIMESTAMP) && obj.has(GeneratedKosyncContract.FIELD_TIMESTAMP)) {
-            val raw = obj.opt(GeneratedKosyncContract.FIELD_TIMESTAMP)
-            val parsed = when (raw) {
-                is Number -> raw.toLong()
-                is String -> raw.toLongOrNull()
-                else -> null
-            }
-            parsed?.takeIf { it > 0L }
-        } else {
-            null
-        }
+        val percentage = obj.optFiniteDouble(GeneratedKosyncContract.FIELD_PERCENTAGE)
+            ?.let { ProgressFraction.of(it) }
+        val progress = obj.optNonEmptyString(GeneratedKosyncContract.FIELD_PROGRESS)
+        val device = obj.optNonEmptyString(GeneratedKosyncContract.FIELD_DEVICE)
+        val deviceId = DeviceId.ofOrNull(obj.optNonEmptyString(GeneratedKosyncContract.FIELD_DEVICE_ID))
+        val timestamp = obj.optPositiveLong(GeneratedKosyncContract.FIELD_TIMESTAMP)
+            ?.let { EpochSeconds.ofPositive(it) }
 
         return ProgressPayload(
             document = document,
@@ -192,128 +152,65 @@ object KosyncProtocol {
             percentage = percentage,
             device = device,
             deviceId = deviceId,
-            timestampSeconds = timestampSeconds
+            timestamp = timestamp
         )
     }
 
     /**
-     * Converts a finite reading-progress fraction in `[0.0, 1.0]` to a whole
-     * percentage `[0, 100]` by truncation (floor), matching Kobalt's reader
-     * display (`document_navigator.cpp: int(fraction.toDouble() * 100)` and
-     * `reading_progress.cpp: int(100 * (page + 1) / pages)`).
+     * Maps a typed KOSync [ProgressFraction] and optional authoritative [lastAccess]
+     * timestamp into Onyx Metadata columns (`readingStatus`, `progress`, `lastAccess`).
      *
-     * Uses [BigDecimal.valueOf] decimal scaling so exact fractions like `0.29`,
-     * `0.57`, and `0.58` (`29/50`) do not underflow by 1% due to IEEE-754
-     * binary64 multiplication (`0.58 * 100.0 == 57.99999999999999`).
+     * Never fabricates a wall-clock timestamp internally: callers must explicitly pass
+     * the authoritative event time (e.g., `payload.timestamp?.toMillis() ?: now` for a
+     * live local PUT, or `payload.timestamp?.toMillis()` for a remote GET).
      *
-     * Single conversion point shared by [mapPercentageToOnyx] and
-     * [formatPercentLabel] so Onyx library rows and Bridge status labels
-     * cannot diverge on rounding mode.
-     */
-    fun fractionToTruncatedPercent(fraction: Double): Int {
-        val clamped = fraction.coerceIn(0.0, 1.0)
-        if (clamped <= 0.0) return 0
-        return BigDecimal.valueOf(clamped).movePointRight(2).toInt().coerceIn(0, 100)
-    }
-
-    /**
-     * Maps KOSync fractional progress (0.0..1.0) and optional epoch-second timestamp
-     * into Onyx Metadata columns (readingStatus, progress, lastAccess ms).
-     *
-     * Returns null when percentage is missing, invalid, or <= 0.0 (avoiding wiping Onyx rows).
+     * Truncates fractions via [ProgressFraction.toTruncatedPercent] to match Kobalt's
+     * reader display. Returns `null` when percentage is missing or non-positive.
      */
     fun mapPercentageToOnyx(
-        percentage: Double?,
-        timestampSeconds: Long?,
-        nowMs: Long = System.currentTimeMillis(),
-        finishThreshold: Double = DEFAULT_FINISH_THRESHOLD
+        percentage: ProgressFraction?,
+        lastAccess: EpochMillis?,
+        finishThreshold: ProgressFraction = ProgressFraction.DEFAULT_FINISH_THRESHOLD
     ): OnyxProgressMapping? {
-        if (percentage == null || !percentage.isFinite() || percentage <= 0.0) {
+        if (percentage == null || !percentage.isPositive) {
             return null
         }
 
-        val clamped = percentage.coerceAtMost(1.0)
-        val lastAccessMs = if (timestampSeconds != null && timestampSeconds > 0L) {
-            timestampSeconds * 1000L
-        } else {
-            nowMs
-        }
-
-        return if (clamped >= finishThreshold) {
+        return if (percentage.isFinished(finishThreshold)) {
             OnyxProgressMapping(
-                readingStatus = STATUS_FINISHED,
+                readingStatus = OnyxReadingStatus.FINISHED,
                 progressText = "1/1",
-                lastAccessMs = lastAccessMs
+                lastAccess = lastAccess
             )
         } else {
-            val pctInt = fractionToTruncatedPercent(clamped).coerceIn(1, 99)
             OnyxProgressMapping(
-                readingStatus = STATUS_READING,
-                progressText = "$pctInt/100",
-                lastAccessMs = lastAccessMs
+                readingStatus = OnyxReadingStatus.READING,
+                progressText = percentage.toTruncatedPercent().toOnyxReadingProgressText(),
+                lastAccess = lastAccess
             )
         }
     }
 
     /**
-     * Normalizes a user-supplied KOSync server base URL: trims whitespace,
-     * query/fragment, and trailing slashes, and strips any accidentally pasted
-     * KOSync protocol endpoint suffix (`/users/auth`, `/users/create`,
-     * `/syncs/progress`, `/syncs/progress/<doc>`, `/healthcheck`).
-     *
-     * Strictly server-brand-agnostic: never rewrites arbitrary base paths or
-     * appends server-specific prefixes. The user owns the server's base URL.
+     * Normalizes a user-supplied KOSync server base URL via [BaseUrl.parse].
+     * Strictly protocol-generic; never rewrites arbitrary server paths or brands.
      */
     fun normalizeBaseUrl(rawUrl: String): String {
-        val trimmed = rawUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
-        if (trimmed.isEmpty()) return ""
-
-        val schemeIdx = trimmed.indexOf("://")
-        val pathStart = if (schemeIdx >= 0) trimmed.indexOf('/', schemeIdx + 3) else -1
-        if (pathStart < 0) return trimmed
-
-        val origin = trimmed.substring(0, pathStart)
-        var path = trimmed.substring(pathStart)
-
-        val exactEndpointSuffixes = listOf(
-            GeneratedKosyncContract.AUTH_PATH,
-            GeneratedKosyncContract.CREATE_PATH,
-            GeneratedKosyncContract.PROGRESS_PUT_PATH,
-            GeneratedKosyncContract.HEALTHCHECK_PATH
-        )
-        for (suffix in exactEndpointSuffixes) {
-            if (path.endsWith(suffix)) {
-                path = path.removeSuffix(suffix)
-                return (origin + path).trimEnd('/')
+        return when (val parsed = BaseUrl.parse(rawUrl)) {
+            is BaseUrlParseResult.Valid -> parsed.url.value
+            is BaseUrlParseResult.Empty -> ""
+            is BaseUrlParseResult.Invalid -> {
+                val trimmed = rawUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+                val schemeIdx = trimmed.indexOf("://")
+                BaseUrl.stripPastedKosyncEndpoint(trimmed, schemeIdx)
             }
         }
-
-        // Also strip pasted GET progress URLs like .../syncs/progress/<hash>
-        val rawDoc = extractRawDocumentFromGetProgressPath(path)
-        if (rawDoc != null) {
-            val fullGetSuffix = buildGetProgressPath(rawDoc)
-            if (path.endsWith(fullGetSuffix)) {
-                path = path.removeSuffix(fullGetSuffix)
-                return (origin + path).trimEnd('/')
-            }
-        }
-
-        return trimmed
     }
 
-    fun buildUpstreamUrl(baseUrl: String, requestPathAndQuery: String): String {
-        val cleanBase = normalizeBaseUrl(baseUrl)
-        val cleanPath = if (requestPathAndQuery.startsWith("/")) {
-            requestPathAndQuery
-        } else {
-            "/$requestPathAndQuery"
-        }
-        return "$cleanBase$cleanPath"
-    }
+    fun buildUpstreamUrl(baseUrl: BaseUrl, requestPathAndQuery: String): String =
+        baseUrl.resolve(requestPathAndQuery)
 
-    /**
-     * Strips query string and normalizes trailing slash for route matching.
-     */
+    /** Strips query string and normalizes trailing slash for route matching. */
     fun cleanRoutePath(pathAndQuery: String): String {
         val noQuery = pathAndQuery.substringBefore('?')
         return if (noQuery.length > 1) noQuery.trimEnd('/') else noQuery
@@ -326,93 +223,71 @@ object KosyncProtocol {
     }
 
     /**
-     * Extracts the raw document ID segment from a GET progress path matching
+     * Extracts a validated [WireBookHash] from a GET progress path matching
      * [GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE] (with optional base
      * prefix), rejecting path-traversal segments (`.` / `..`) and non-segment
-     * characters. Preserves original case for upstream wire reconstruction.
+     * characters while preserving original wire case.
      */
-    fun extractRawDocumentFromGetProgressPath(pathAndQuery: String): String? {
-        val clean = cleanRoutePath(pathAndQuery)
-        if (PROGRESS_GET_SUFFIX.isNotEmpty() && !clean.endsWith(PROGRESS_GET_SUFFIX)) {
-            return null
-        }
-        val withoutSuffix = if (PROGRESS_GET_SUFFIX.isNotEmpty()) {
-            clean.removeSuffix(PROGRESS_GET_SUFFIX)
-        } else {
-            clean
-        }
-        val idx = withoutSuffix.lastIndexOf(PROGRESS_GET_PREFIX)
-        if (idx < 0) return null
-        val doc = withoutSuffix.substring(idx + PROGRESS_GET_PREFIX.length)
-        if (doc.isEmpty() || doc == "." || doc == ".." || !SAFE_DOCUMENT_ID_REGEX.matches(doc)) {
-            return null
-        }
-        return doc
-    }
+    fun extractWireDocumentFromGetProgressPath(pathAndQuery: String): WireBookHash? =
+        BaseUrl.extractWireBookHashFromPath(cleanRoutePath(pathAndQuery))
 
-    /** Lowercased document hash extracted from a GET progress path, or null. */
-    fun extractDocumentFromGetProgressPath(pathAndQuery: String): String? {
-        return extractRawDocumentFromGetProgressPath(pathAndQuery)?.lowercase()
-    }
+    /** Lowercased [BookHash] extracted from a GET progress path, or null. */
+    fun extractDocumentFromGetProgressPath(pathAndQuery: String): BookHash? =
+        extractWireDocumentFromGetProgressPath(pathAndQuery)?.normalized
 
     /**
      * Builds the canonical upstream GET progress path directly from
-     * [GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE].
+     * [GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE]. Accepts only a
+     * validated [WireBookHash], making traversal paths unconstructible.
      */
-    fun buildGetProgressPath(document: String): String {
-        return GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE
-            .replace(BOOK_HASH_PLACEHOLDER, document)
-    }
+    fun buildGetProgressPath(document: WireBookHash): String =
+        GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE
+            .replace(BOOK_HASH_PLACEHOLDER, document.raw)
 
     /**
      * Verifies a GET /users/auth response against reference koreader-sync-server
-     * ({"authorized":"OK"}) and Grimmory / kosync-dotnet ({"username":"..."}).
+     * (`{"authorized":"OK"}`) and Grimmory / kosync-dotnet (`{"username":"..."}`).
      */
     fun isAuthResponseValid(
         statusCode: Int,
         responseBody: String,
-        expectedUsername: String? = null
+        expectedUsername: String
     ): Boolean {
         if (statusCode != 200) return false
         val trimmed = responseBody.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("[")) return false
         return try {
             val obj = JSONObject(trimmed)
-            val okField = GeneratedKosyncContract.AUTH_OK_FIELD
-            val authorized = if (!obj.isNull(okField)) obj.optString(okField, "") else ""
+            val authorized = obj.optNonEmptyString(GeneratedKosyncContract.AUTH_OK_FIELD)
             if (authorized == GeneratedKosyncContract.AUTH_OK_VALUE) return true
-            val userField = GeneratedKosyncContract.AUTH_USER_FIELD
-            val username = if (!obj.isNull(userField)) obj.optString(userField, "") else ""
-            if (username.isNotEmpty()) {
-                expectedUsername == null || username == expectedUsername
-            } else {
-                false
-            }
+            val username = obj.optNonEmptyString(GeneratedKosyncContract.AUTH_USER_FIELD)
+            username != null && username == expectedUsername
         } catch (_: Exception) {
             false
         }
     }
 
     /**
-     * Standard KOSync acknowledgement payload returned when a PUT /syncs/progress
-     * has been accepted locally and durably queued for store-and-forward retry.
+     * Standard KOSync acknowledgement payload (`{"document":...,"timestamp":...}`)
+     * accepted by KOReader, Kobalt Qt (`acknowledgesProgress`), and Kobalt Android
+     * `KosyncWork` without error-looping.
      */
-    fun formatQueuedPutAck(document: String, timestampSeconds: Long): String {
-        val obj = JSONObject()
-        obj.put(GeneratedKosyncContract.FIELD_DOCUMENT, document)
-        obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, timestampSeconds)
-        return obj.toString()
+    fun formatPutAck(document: BookHash, timestamp: EpochSeconds): String {
+        return JSONObject()
+            .put(GeneratedKosyncContract.FIELD_DOCUMENT, document.value)
+            .put(GeneratedKosyncContract.FIELD_TIMESTAMP, timestamp.value)
+            .toString()
     }
 
     /**
      * Synthesizes a KOSync GET /syncs/progress/:document response from a queued
      * PUT payload so a reader can recover its own latest offline progress.
      */
-    fun enrichQueuedPayloadForGet(rawPutBody: String, createdAtMs: Long): String {
+    fun enrichQueuedPayloadForGet(rawPutBody: String, createdAt: EpochMillis): String {
         return try {
             val obj = JSONObject(rawPutBody)
             if (!obj.has(GeneratedKosyncContract.FIELD_TIMESTAMP) || obj.isNull(GeneratedKosyncContract.FIELD_TIMESTAMP)) {
-                obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, createdAtMs / 1000L)
+                obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, createdAt.toSeconds().value)
             }
             obj.toString()
         } catch (_: Exception) {
@@ -420,9 +295,36 @@ object KosyncProtocol {
         }
     }
 
-    fun formatPercentLabel(percentage: Double?): String {
-        if (percentage == null || !percentage.isFinite()) return "?%"
-        val pct = fractionToTruncatedPercent(percentage)
-        return "$pct%"
+    fun formatPercentLabel(percentage: ProgressFraction?): String =
+        percentage?.toPercentLabel() ?: "?%"
+
+    // -------------------------------------------------------------------------
+    // Shared JSON field extraction helpers — NEVER default missing/invalid to 0
+    // -------------------------------------------------------------------------
+
+    private fun JSONObject.optNonEmptyString(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val raw = opt(key)
+        return (raw as? String)?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun JSONObject.optFiniteDouble(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        val parsed = when (val raw = opt(key)) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        }
+        return parsed?.takeIf { it.isFinite() }
+    }
+
+    private fun JSONObject.optPositiveLong(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        val parsed = when (val raw = opt(key)) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+        return parsed?.takeIf { it > 0L }
     }
 }

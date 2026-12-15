@@ -1,5 +1,6 @@
 package com.booxkosync.bridge.hash
 
+import com.booxkosync.bridge.domain.BookHash
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
@@ -15,6 +16,7 @@ import kotlin.math.min
 object PartialMd5Hasher {
 
     const val SAMPLE_SIZE = 1024
+    private const val HEX_CHARS = "0123456789abcdef"
 
     val SAMPLE_OFFSETS = longArrayOf(
         0L,              // sample 0 (i = -1)
@@ -32,9 +34,9 @@ object PartialMd5Hasher {
     )
 
     /**
-     * Computes KOReader's binary partial MD5 for [file] as a 32-char lowercase hex string.
+     * Computes KOReader's binary partial MD5 for [file] as a typed [BookHash].
      */
-    fun computePartialMd5(file: File): String {
+    fun computePartialMd5(file: File): BookHash {
         val digest = MessageDigest.getInstance("MD5")
         val buffer = ByteArray(SAMPLE_SIZE)
 
@@ -60,15 +62,17 @@ object PartialMd5Hasher {
             }
         }
 
-        return digest.digest().toLowerHex()
+        val hex = digest.digest().toLowerHex()
+        return requireNotNull(BookHash.parse(hex)) { "MD5 hex digest must be a valid BookHash" }
     }
 
     /**
      * Computes KOSync filename-mode document hash: lowercase MD5 of UTF-8 basename.
      */
-    fun computeFilenameMd5(pathOrName: String): String {
+    fun computeFilenameMd5(pathOrName: String): BookHash {
         val basename = File(pathOrName).name
-        return md5Hex(basename)
+        val hex = md5Hex(basename)
+        return requireNotNull(BookHash.parse(hex)) { "Filename MD5 hex digest must be a valid BookHash" }
     }
 
     /**
@@ -82,12 +86,11 @@ object PartialMd5Hasher {
     }
 
     private fun ByteArray.toLowerHex(): String {
-        val hexChars = "0123456789abcdef"
         val out = CharArray(size * 2)
         for (i in indices) {
             val v = this[i].toInt() and 0xFF
-            out[i * 2] = hexChars[v ushr 4]
-            out[i * 2 + 1] = hexChars[v and 0x0F]
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
         }
         return String(out)
     }

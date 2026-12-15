@@ -3,8 +3,12 @@ package com.booxkosync.bridge.onyx
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.OnyxReadingStatus
 import com.booxkosync.bridge.kosync.KosyncProtocol
 
 data class OnyxBookRecord(
@@ -14,13 +18,28 @@ data class OnyxBookRecord(
     val nativeAbsolutePath: String,
     val type: String?,
     val progress: String?,
-    val readingStatus: Int,
-    val lastAccess: Long?
+    val readingStatus: OnyxReadingStatus?,
+    val lastAccess: EpochMillis?
 )
 
 sealed class OnyxQueryResult {
     data class Success(val books: List<OnyxBookRecord>) : OnyxQueryResult()
     data class Unavailable(val reason: String) : OnyxQueryResult()
+}
+
+sealed class OnyxUpdateOutcome {
+    data class Updated(val rows: Int) : OnyxUpdateOutcome()
+    data object NotFound : OnyxUpdateOutcome()
+    data class Failed(val reason: String) : OnyxUpdateOutcome()
+}
+
+interface OnyxMetadataRepository {
+    fun queryIndexedBooks(): OnyxQueryResult
+    fun queryBookByPath(nativeAbsolutePath: String): OnyxBookRecord?
+    fun updateBookProgress(
+        nativeAbsolutePath: String,
+        mapping: KosyncProtocol.OnyxProgressMapping
+    ): OnyxUpdateOutcome
 }
 
 /**
@@ -31,11 +50,11 @@ sealed class OnyxQueryResult {
  * never terminates our foreground proxy process, and always passes an explicit
  * 8-column projection to avoid CursorWindow overflow from `extraAttributes`.
  */
-class OnyxMetadataStore(private val context: Context) {
+class OnyxMetadataStore(private val context: Context) : OnyxMetadataRepository {
 
     private val resolver = context.applicationContext.contentResolver
 
-    fun queryIndexedBooks(): OnyxQueryResult {
+    override fun queryIndexedBooks(): OnyxQueryResult {
         return try {
             val client = resolver.acquireUnstableContentProviderClient(METADATA_URI)
                 ?: return OnyxQueryResult.Unavailable(
@@ -49,22 +68,7 @@ class OnyxMetadataStore(private val context: Context) {
                 cursor.use { c ->
                     val books = ArrayList<OnyxBookRecord>(c.count)
                     while (c.moveToNext()) {
-                        val path = c.getString(COL_NATIVE_ABSOLUTE_PATH)
-                        if (path.isNullOrBlank()) continue
-                        val lastAccess = if (c.isNull(COL_LAST_ACCESS)) null else c.getLong(COL_LAST_ACCESS)
-                        val readingStatus = if (c.isNull(COL_READING_STATUS)) 0 else c.getInt(COL_READING_STATUS)
-                        books.add(
-                            OnyxBookRecord(
-                                id = c.getString(COL_ID),
-                                uuid = c.getString(COL_UUID),
-                                name = c.getString(COL_NAME),
-                                nativeAbsolutePath = path,
-                                type = c.getString(COL_TYPE),
-                                progress = c.getString(COL_PROGRESS),
-                                readingStatus = readingStatus,
-                                lastAccess = lastAccess
-                            )
-                        )
+                        c.toOnyxBookRecord()?.let { books.add(it) }
                     }
                     OnyxQueryResult.Success(books)
                 }
@@ -78,7 +82,7 @@ class OnyxMetadataStore(private val context: Context) {
         }
     }
 
-    fun queryBookByPath(nativeAbsolutePath: String): OnyxBookRecord? {
+    override fun queryBookByPath(nativeAbsolutePath: String): OnyxBookRecord? {
         return try {
             val client = resolver.acquireUnstableContentProviderClient(METADATA_URI) ?: return null
             client.use { provider ->
@@ -91,17 +95,7 @@ class OnyxMetadataStore(private val context: Context) {
                 ) ?: return null
                 cursor.use { c ->
                     if (!c.moveToFirst()) return null
-                    val path = c.getString(COL_NATIVE_ABSOLUTE_PATH) ?: return null
-                    OnyxBookRecord(
-                        id = c.getString(COL_ID),
-                        uuid = c.getString(COL_UUID),
-                        name = c.getString(COL_NAME),
-                        nativeAbsolutePath = path,
-                        type = c.getString(COL_TYPE),
-                        progress = c.getString(COL_PROGRESS),
-                        readingStatus = if (c.isNull(COL_READING_STATUS)) 0 else c.getInt(COL_READING_STATUS),
-                        lastAccess = if (c.isNull(COL_LAST_ACCESS)) null else c.getLong(COL_LAST_ACCESS)
-                    )
+                    c.toOnyxBookRecord()
                 }
             }
         } catch (e: Exception) {
@@ -114,19 +108,19 @@ class OnyxMetadataStore(private val context: Context) {
      * Updates reading progress, status, and lastAccess for an Onyx-indexed book matched by
      * exact `nativeAbsolutePath`. Emits `com.onyx.statisticswidget.action.UPDATE` when >= 1 row changes.
      */
-    fun updateBookProgress(
+    override fun updateBookProgress(
         nativeAbsolutePath: String,
         mapping: KosyncProtocol.OnyxProgressMapping
-    ): Int {
+    ): OnyxUpdateOutcome {
         return try {
             val client = resolver.acquireUnstableContentProviderClient(METADATA_URI)
-                ?: return -1
+                ?: return OnyxUpdateOutcome.Failed("Onyx Metadata ContentProvider unavailable")
 
             val updatedRows = client.use { provider ->
                 val values = ContentValues().apply {
                     put("progress", mapping.progressText)
-                    put("readingStatus", mapping.readingStatus)
-                    put("lastAccess", mapping.lastAccessMs)
+                    put("readingStatus", mapping.readingStatus.code)
+                    mapping.lastAccess?.let { put("lastAccess", it.value) }
                 }
                 provider.update(
                     METADATA_URI,
@@ -138,20 +132,41 @@ class OnyxMetadataStore(private val context: Context) {
 
             if (updatedRows > 0) {
                 context.applicationContext.sendBroadcast(Intent(ACTION_UPDATE_WIDGET))
+                OnyxUpdateOutcome.Updated(updatedRows)
+            } else {
+                OnyxUpdateOutcome.NotFound
             }
-            updatedRows
         } catch (e: Exception) {
             Log.e(TAG, "Error updating Onyx Metadata for $nativeAbsolutePath", e)
-            -1
+            OnyxUpdateOutcome.Failed("Failed updating Onyx Metadata: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    private fun Cursor.toOnyxBookRecord(): OnyxBookRecord? {
+        val path = getString(COL_NATIVE_ABSOLUTE_PATH)
+        if (path.isNullOrBlank()) return null
+        val lastAccess = if (isNull(COL_LAST_ACCESS)) null else EpochMillis(getLong(COL_LAST_ACCESS))
+        val readingStatus = if (isNull(COL_READING_STATUS)) {
+            null
+        } else {
+            OnyxReadingStatus.fromCode(getInt(COL_READING_STATUS))
+        }
+        return OnyxBookRecord(
+            id = getString(COL_ID),
+            uuid = getString(COL_UUID),
+            name = getString(COL_NAME),
+            nativeAbsolutePath = path,
+            type = getString(COL_TYPE),
+            progress = getString(COL_PROGRESS),
+            readingStatus = readingStatus,
+            lastAccess = lastAccess
+        )
     }
 
     companion object {
         private const val TAG = "OnyxMetadataStore"
 
-        val METADATA_URI: Uri = Uri.parse(
-            "content://com.onyx.content.database.ContentProvider/Metadata"
-        )
+        val METADATA_URI: Uri = "content://com.onyx.content.database.ContentProvider/Metadata".toUri()
 
         const val ACTION_UPDATE_WIDGET = "com.onyx.statisticswidget.action.UPDATE"
 

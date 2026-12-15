@@ -10,22 +10,24 @@ import android.os.Build
 import android.os.Environment
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.OnyxReadingStatus
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.KosyncProtocol
 import java.io.File
-import kotlin.math.abs
 
 sealed class OnyxWriteResult {
     data class Updated(
         val bookTitle: String,
         val path: String,
         val progressText: String,
-        val readingStatus: Int
+        val readingStatus: OnyxReadingStatus
     ) : OnyxWriteResult()
 
     data class Unchanged(val bookTitle: String, val path: String) : OnyxWriteResult()
     data class SkippedLocalNewer(val bookTitle: String, val path: String) : OnyxWriteResult()
-    data class NotFoundInOnyx(val documentHash: String) : OnyxWriteResult()
+    data class NotFoundInOnyx(val documentHash: BookHash) : OnyxWriteResult()
     data class PermissionMissing(val reason: String) : OnyxWriteResult()
     data class ProviderUnavailable(val reason: String) : OnyxWriteResult()
     data class Ignored(val reason: String) : OnyxWriteResult()
@@ -34,7 +36,7 @@ sealed class OnyxWriteResult {
 interface OnyxLibrarySink {
     fun applyProgress(
         payload: KosyncProtocol.ProgressPayload,
-        protectNewerLocal: Boolean = false
+        protectNewerLocal: Boolean
     ): OnyxWriteResult
 }
 
@@ -42,21 +44,37 @@ data class CachedBookHash(
     val path: String,
     val fileSize: Long,
     val lastModified: Long,
-    val binaryMd5: String?,
-    val filenameMd5: String
+    val binaryMd5: BookHash?,
+    val filenameMd5: BookHash
 )
+
+interface BookHashCache {
+    fun findPathByHash(documentHash: BookHash): CachedBookHash?
+    fun getByPath(path: String): CachedBookHash?
+    fun upsert(entry: CachedBookHash)
+    fun deleteByPath(path: String)
+}
 
 /**
  * Local SQLite cache mapping Onyx-indexed book file paths to their KOReader
  * partial-MD5 and filename-MD5 hashes. Invalidates automatically when file size
  * or last-modified timestamp changes.
  */
-class BookHashCacheDb(context: Context) : SQLiteOpenHelper(
+class BookHashCacheDb internal constructor(
+    context: Context,
+    dbName: String = DB_NAME
+) : SQLiteOpenHelper(
     context.applicationContext,
-    DB_NAME,
+    dbName,
     null,
     DB_VERSION
-) {
+), BookHashCache {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -79,28 +97,26 @@ class BookHashCacheDb(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    fun findPathByHash(documentHash: String): CachedBookHash? {
-        val normalized = documentHash.lowercase()
+    override fun findPathByHash(documentHash: BookHash): CachedBookHash? {
         val db = readableDatabase
-
         // Prefer binary partial-MD5 match over filename-MD5 fallback.
-        querySingle(db, "binary_md5 = ?", arrayOf(normalized))?.let { return it }
-        return querySingle(db, "filename_md5 = ?", arrayOf(normalized))
+        querySingle(db, "binary_md5 = ?", arrayOf(documentHash.value))?.let { return it }
+        return querySingle(db, "filename_md5 = ?", arrayOf(documentHash.value))
     }
 
     @Synchronized
-    fun getByPath(path: String): CachedBookHash? {
+    override fun getByPath(path: String): CachedBookHash? {
         return querySingle(readableDatabase, "path = ?", arrayOf(path))
     }
 
     @Synchronized
-    fun upsert(entry: CachedBookHash) {
+    override fun upsert(entry: CachedBookHash) {
         val values = ContentValues().apply {
             put("path", entry.path)
             put("file_size", entry.fileSize)
             put("last_modified", entry.lastModified)
-            if (entry.binaryMd5 != null) put("binary_md5", entry.binaryMd5) else putNull("binary_md5")
-            put("filename_md5", entry.filenameMd5)
+            if (entry.binaryMd5 != null) put("binary_md5", entry.binaryMd5.value) else putNull("binary_md5")
+            put("filename_md5", entry.filenameMd5.value)
         }
         writableDatabase.insertWithOnConflict(
             TABLE_HASHES,
@@ -111,7 +127,7 @@ class BookHashCacheDb(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    fun deleteByPath(path: String) {
+    override fun deleteByPath(path: String) {
         writableDatabase.delete(TABLE_HASHES, "path = ?", arrayOf(path))
     }
 
@@ -131,20 +147,31 @@ class BookHashCacheDb(context: Context) : SQLiteOpenHelper(
             "1"
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
+            val filenameHash = BookHash.parse(cursor.getString(4)) ?: return null
+            val binaryHash = if (cursor.isNull(3)) null else BookHash.parse(cursor.getString(3))
             return CachedBookHash(
                 path = cursor.getString(0),
                 fileSize = cursor.getLong(1),
                 lastModified = cursor.getLong(2),
-                binaryMd5 = if (cursor.isNull(3)) null else cursor.getString(3),
-                filenameMd5 = cursor.getString(4)
+                binaryMd5 = binaryHash,
+                filenameMd5 = filenameHash
             )
         }
     }
 
     companion object {
-        private const val DB_NAME = "book_hash_cache.db"
+        const val DB_NAME = "book_hash_cache.db"
         private const val DB_VERSION = 1
         private const val TABLE_HASHES = "book_hash_cache"
+
+        @Volatile
+        private var instance: BookHashCacheDb? = null
+
+        fun getInstance(context: Context): BookHashCacheDb {
+            return instance ?: synchronized(this) {
+                instance ?: BookHashCacheDb(context.applicationContext).also { instance = it }
+            }
+        }
     }
 }
 
@@ -153,22 +180,39 @@ class BookHashCacheDb(context: Context) : SQLiteOpenHelper(
  * its reading progress in the stock Boox library database.
  */
 class OnyxBookSyncWriter(
-    private val context: Context,
-    private val metadataStore: OnyxMetadataStore,
-    private val hashCache: BookHashCacheDb
+    private val metadataStore: OnyxMetadataRepository,
+    private val hashCache: BookHashCache,
+    private val hasStorageAccess: () -> Boolean,
+    private val clock: () -> EpochMillis = { EpochMillis.now() },
+    private val logWarning: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } }
 ) : OnyxLibrarySink {
+
+    constructor(
+        context: Context,
+        metadataStore: OnyxMetadataStore,
+        hashCache: BookHashCacheDb
+    ) : this(
+        metadataStore = metadataStore,
+        hashCache = hashCache,
+        hasStorageAccess = { hasAllFilesAccess(context) }
+    )
 
     @Synchronized
     override fun applyProgress(
         payload: KosyncProtocol.ProgressPayload,
         protectNewerLocal: Boolean
     ): OnyxWriteResult {
+        // For live local PUTs (protectNewerLocal == false), the event time is now if the
+        // client omitted timestamp. For remote GETs (protectNewerLocal == true), never
+        // fabricate a wall-clock timestamp if upstream omitted timestamp.
+        val effectiveLastAccess: EpochMillis? = payload.timestamp?.toMillis()
+            ?: if (!protectNewerLocal) clock() else null
         val mapping = KosyncProtocol.mapPercentageToOnyx(
             percentage = payload.percentage,
-            timestampSeconds = payload.timestampSeconds
+            lastAccess = effectiveLastAccess
         ) ?: return OnyxWriteResult.Ignored("No positive percentage in payload")
 
-        val docHash = payload.document.lowercase()
+        val docHash = payload.document
 
         // 1. Fast path: resolve from local SQLite hash cache and validate file hasn't changed.
         val cachedHit = hashCache.findPathByHash(docHash)
@@ -194,7 +238,7 @@ class OnyxBookSyncWriter(
             is OnyxQueryResult.Success -> queryResult.books
         }
 
-        val hasStorageAccess = hasAllFilesAccess(context)
+        val storageGranted = hasStorageAccess()
         var matchedBook: OnyxBookRecord? = null
         var filenameFallbackBook: OnyxBookRecord? = null
         var readErrors = 0
@@ -210,19 +254,19 @@ class OnyxBookSyncWriter(
             val fileSize = file.length()
             val lastMod = file.lastModified()
 
-            val binaryHash: String? = if (
+            val binaryHash: BookHash? = if (
                 existingCache != null &&
                 existingCache.fileSize == fileSize &&
                 existingCache.lastModified == lastMod &&
                 existingCache.binaryMd5 != null
             ) {
                 existingCache.binaryMd5
-            } else if (hasStorageAccess) {
+            } else if (storageGranted) {
                 try {
                     PartialMd5Hasher.computePartialMd5(file)
                 } catch (e: Exception) {
                     readErrors++
-                    Log.w(TAG, "Cannot hash ${book.nativeAbsolutePath}: ${e.message}")
+                    logWarning("Cannot hash ${book.nativeAbsolutePath}: ${e.message}")
                     null
                 }
             } else {
@@ -252,7 +296,7 @@ class OnyxBookSyncWriter(
 
         val target = matchedBook ?: filenameFallbackBook
         if (target == null) {
-            if (!hasStorageAccess) {
+            if (!storageGranted) {
                 return OnyxWriteResult.PermissionMissing(
                     "All Files Access permission required to match book partial-MD5 hash"
                 )
@@ -271,18 +315,25 @@ class OnyxBookSyncWriter(
     private fun refreshEntryIfStale(file: File, cached: CachedBookHash): CachedBookHash {
         val currentSize = file.length()
         val currentMod = file.lastModified()
-        if (currentSize == cached.fileSize && currentMod == cached.lastModified && cached.binaryMd5 != null) {
+        val statUnchanged = currentSize == cached.fileSize && currentMod == cached.lastModified
+        val storageGranted = hasStorageAccess()
+
+        // If stat is unchanged and we either already have a binary hash or cannot
+        // read files right now, preserve the cached entry instead of clobbering it.
+        if (statUnchanged && (cached.binaryMd5 != null || !storageGranted)) {
             return cached
         }
-        val binaryMd5 = if (hasAllFilesAccess(context)) {
+
+        val binaryMd5 = if (storageGranted) {
             try {
                 PartialMd5Hasher.computePartialMd5(file)
             } catch (_: Exception) {
-                null
+                if (statUnchanged) cached.binaryMd5 else null
             }
         } else {
             null
         }
+
         val updated = CachedBookHash(
             path = cached.path,
             fileSize = currentSize,
@@ -304,36 +355,37 @@ class OnyxBookSyncWriter(
 
         if (protectNewerLocal &&
             book.lastAccess != null &&
-            payload.timestampSeconds != null &&
-            book.lastAccess > payload.timestampSeconds * 1000L
+            payload.timestamp != null &&
+            book.lastAccess > payload.timestamp.toMillis()
         ) {
             return OnyxWriteResult.SkippedLocalNewer(title, book.nativeAbsolutePath)
         }
 
         val sameStatus = book.readingStatus == mapping.readingStatus
         val sameProgress = book.progress == mapping.progressText
-        val sameTimestamp = book.lastAccess != null && abs(book.lastAccess - mapping.lastAccessMs) <= 1_000L
+        val sameTimestamp = mapping.lastAccess == null || (
+            book.lastAccess != null &&
+                book.lastAccess.isWithin(mapping.lastAccess, TIMESTAMP_DEDUPE_TOLERANCE_MS)
+            )
         if (sameStatus && sameProgress && sameTimestamp) {
             return OnyxWriteResult.Unchanged(title, book.nativeAbsolutePath)
         }
 
-        val rows = metadataStore.updateBookProgress(book.nativeAbsolutePath, mapping)
-        return if (rows > 0) {
-            OnyxWriteResult.Updated(
+        return when (val outcome = metadataStore.updateBookProgress(book.nativeAbsolutePath, mapping)) {
+            is OnyxUpdateOutcome.Updated -> OnyxWriteResult.Updated(
                 bookTitle = title,
                 path = book.nativeAbsolutePath,
                 progressText = mapping.progressText,
                 readingStatus = mapping.readingStatus
             )
-        } else if (rows == 0) {
-            OnyxWriteResult.NotFoundInOnyx(payload.document)
-        } else {
-            OnyxWriteResult.ProviderUnavailable("Failed updating Onyx Metadata row for $title")
+            is OnyxUpdateOutcome.NotFound -> OnyxWriteResult.NotFoundInOnyx(payload.document)
+            is OnyxUpdateOutcome.Failed -> OnyxWriteResult.ProviderUnavailable(outcome.reason)
         }
     }
 
     companion object {
         private const val TAG = "OnyxBookSyncWriter"
+        private const val TIMESTAMP_DEDUPE_TOLERANCE_MS = 1_000L
 
         fun hasAllFilesAccess(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

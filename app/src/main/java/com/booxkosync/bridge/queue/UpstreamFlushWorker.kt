@@ -33,21 +33,25 @@ class UpstreamFlushWorker(
 
     override fun doWork(): Result {
         val configStore = ConfigStore(applicationContext)
-        val queueStore = SqlitePendingUpdateStore(applicationContext)
-        val forwarder = OkHttpUpstreamForwarder(configStore)
-        val flusher = UpstreamQueueFlusher(
-            configProvider = configStore,
-            statusRecorder = configStore,
-            queueStore = queueStore,
-            forwarder = forwarder
-        )
+        val queueStore = SqlitePendingUpdateStore.getInstance(applicationContext)
 
-        return try {
-            val outcome = flusher.flushAll()
+        return OkHttpUpstreamForwarder(configStore).use { forwarder ->
+            val flusher = UpstreamQueueFlusher(
+                configProvider = configStore,
+                statusRecorder = configStore,
+                queueStore = queueStore,
+                forwarder = forwarder,
+                baselineStore = queueStore
+            )
+            val outcome = flusher.flushAll(skipIfBusy = false)
             KosyncProxyService.notifyQueueCountChanged(applicationContext)
             when (outcome) {
                 is FlushOutcome.AllFlushed -> {
                     Log.i(TAG, "Flushed ${outcome.flushedCount} queued KOSync update(s)")
+                    Result.success()
+                }
+                is FlushOutcome.AlreadyInProgress -> {
+                    Log.i(TAG, "Queue flush already in progress")
                     Result.success()
                 }
                 is FlushOutcome.RetryableFailure -> {
@@ -59,8 +63,6 @@ class UpstreamFlushWorker(
                     Result.failure()
                 }
             }
-        } finally {
-            queueStore.close()
         }
     }
 

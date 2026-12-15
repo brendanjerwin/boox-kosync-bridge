@@ -29,11 +29,13 @@ class BootReceiver : BroadcastReceiver() {
         }
 
         val pendingCount = runCatching {
-            SqlitePendingUpdateStore(context).use { it.count() }
-        }.getOrDefault(0)
-        if (pendingCount > 0) {
+            SqlitePendingUpdateStore.getInstance(context).count()
+        }.onFailure { Log.w(TAG, "Failed reading pending queue count on $action", it) }
+            .getOrNull()
+        if (pendingCount != null && pendingCount > 0) {
             Log.i(TAG, "Re-scheduling WorkManager flush for $pendingCount queued update(s)")
-            UpstreamFlushWorker.enqueue(context, ExistingWorkPolicy.KEEP)
+            runCatching { UpstreamFlushWorker.enqueue(context, ExistingWorkPolicy.KEEP) }
+                .onFailure { Log.e(TAG, "Failed to schedule WorkManager flush on $action", it) }
         }
     }
 

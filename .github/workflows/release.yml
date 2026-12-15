@@ -59,8 +59,8 @@ jobs:
       - name: Verify generated contract is current
         run: python3 tools/generate_contract.py --check
 
-      - name: Run unit tests (incl. contract tests)
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit tests (incl. contract tests) and Android lint
+        run: ./gradlew testDebugUnitTest lintDebug --stacktrace
 
       - name: Decode release keystore (if secret present)
         env:

@@ -1,8 +1,99 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">Boox KOSync Bridge</string>
+    <string name="app_subtitle">Local loopback KOSync proxy for Onyx Boox (zero idle polling)</string>
+
     <string name="notification_channel_name">Local KOSync Proxy</string>
     <string name="notification_channel_description">Minimal persistent notification keeping the loopback KOSync listener alive</string>
+    <string name="notification_status_listening">Listening on 127.0.0.1:%1$d</string>
+    <plurals name="notification_status_queued">
+        <item quantity="one">Listening on 127.0.0.1:%1$d • %2$d update queued</item>
+        <item quantity="other">Listening on 127.0.0.1:%1$d • %2$d updates queued</item>
+    </plurals>
+
+    <!-- Local proxy listener card -->
+    <string name="section_local_proxy">LOCAL PROXY LISTENER</string>
+    <string name="status_stopped_initial">Status: STOPPED</string>
+    <string name="status_running">Status: RUNNING on 127.0.0.1:%1$d</string>
+    <string name="status_stopped_configured">Status: STOPPED (configured port %1$d)</string>
+    <string name="reader_endpoint_hint_initial">Point reader app (Kobalt / KOReader) KOSync URL to: http://127.0.0.1:8080</string>
+    <string name="reader_endpoint_hint">Point reader app (Kobalt / KOReader) KOSync server URL to: http://127.0.0.1:%1$d</string>
+    <string name="btn_start_proxy">Start Proxy</string>
+    <string name="btn_stop_proxy">Stop Proxy</string>
+    <string name="btn_copy_url">Copy URL</string>
+    <string name="clipboard_label_proxy_url">Boox KOSync Proxy URL</string>
+    <string name="toast_copied_url">Copied %1$s</string>
+
+    <!-- Sync status & queue card -->
+    <string name="section_sync_status">SYNC STATUS &amp; QUEUE</string>
+    <string name="last_sync_never">Last sync: Never</string>
+    <string name="last_sync_time">Last sync: %1$s</string>
+    <string name="last_forwarded_none">Last forwarded: None yet</string>
+    <string name="last_forwarded_value">Last forwarded: %1$s</string>
+    <string name="queued_updates_zero">Queued updates: 0</string>
+    <string name="queued_updates_retrying">Queued updates: %1$d (retrying via WorkManager when online)</string>
+    <string name="last_error_none">Last error: None</string>
+    <string name="last_error_value">Last error: %1$s</string>
+    <string name="onyx_provider_checking">Onyx Library provider: Checking…</string>
+    <plurals name="onyx_provider_reachable">
+        <item quantity="one">Onyx Library provider: Reachable (%1$d indexed book)</item>
+        <item quantity="other">Onyx Library provider: Reachable (%1$d indexed books)</item>
+    </plurals>
+    <string name="onyx_provider_unavailable">Onyx Library provider: %1$s</string>
+    <string name="btn_flush_queue">Flush Queued Updates Now</string>
+    <string name="toast_flush_scheduled">Queued flush scheduled (runs when connected)</string>
+
+    <!-- Configuration card -->
+    <string name="section_configuration">CONFIGURATION</string>
+    <string name="label_upstream_url">Upstream KOSync Server URL</string>
+    <string name="hint_upstream_url">https://sync.koreader.rocks or https://host/kosync-base-path</string>
+    <string name="label_username">Username</string>
+    <string name="hint_username">KOSync username</string>
+    <string name="label_sync_password">KOReader-sync Password (separate from server account password)</string>
+    <string name="hint_sync_password_enter">Enter KOReader-sync password</string>
+    <string name="hint_sync_password_saved">Saved (MD5 stored — leave blank to keep)</string>
     <string name="password_helper">Separate from any server account password. Hashed locally to lowercase MD5 for x-auth-key; never stored in plaintext.</string>
+    <string name="label_listen_port">Proxy Listen Port (127.0.0.1 only)</string>
+    <string name="hint_listen_port">8080</string>
+    <string name="btn_save_restart">Save &amp; Restart</string>
+    <string name="btn_test_upstream">Test Upstream</string>
+
+    <string name="feedback_port_range" tools:ignore="PluralsCandidate">Port must be between %1$d and %2$d.</string>
+    <string name="feedback_saved_restarted">Saved and restarted proxy on 127.0.0.1:%1$d%2$s</string>
+    <string name="feedback_cleartext_http_note"> (Note: cleartext HTTP)</string>
+    <string name="feedback_enter_url_first">Enter an upstream KOSync server URL first.</string>
+    <string name="feedback_enter_creds_to_test">Enter username and KOReader-sync password to test %1$s.</string>
+    <string name="feedback_testing_upstream">Testing GET %1$s against %2$s…</string>
+    <string name="feedback_test_ok">OK: %1$s</string>
+    <string name="feedback_test_failed">Failed: %1$s</string>
+
+    <!-- Boox setup card -->
+    <string name="section_boox_setup">BOOX SETUP &amp; BATTERY WHITELIST (REQUIRED)</string>
+    <string name="storage_status_checking">1. All Files Access: Checking…</string>
+    <string name="storage_status_granted">1. All Files Access: GRANTED</string>
+    <string name="storage_status_required">1. All Files Access: REQUIRED</string>
+    <string name="storage_helper">Required on Android 13 to compute KOReader partial-MD5 hashes of .epub/.pdf files and match Onyx Library rows.</string>
+    <string name="btn_grant_storage">Grant All Files Access</string>
+    <string name="btn_storage_granted">All Files Access Granted</string>
+
+    <string name="battery_status_checking">2. Android Battery Optimization: Checking…</string>
+    <string name="battery_status_exempt">2. Android Battery Optimization: EXEMPT</string>
+    <string name="battery_status_restricted">2. Android Battery Optimization: RESTRICTED (action needed)</string>
+    <string name="battery_helper">Exempts the loopback listener from Android Doze/Standby termination. Idle CPU and radio usage remain zero.</string>
+    <string name="btn_battery_exempt">Exempt from Battery Optimization</string>
+    <string name="btn_battery_exempted">Battery Optimization Exempted</string>
+
+    <string name="boox_freeze_title">3. Boox App Freeze &amp; Background Whitelist</string>
+    <string name="boox_freeze_confirmed">3. Boox App Freeze &amp; Background Whitelist: CONFIRMED</string>
+    <string name="boox_freeze_action_required">3. Boox App Freeze &amp; Background Whitelist: ACTION REQUIRED</string>
     <string name="boox_freeze_steps">1. On the Boox home/apps screen, long-press Boox KOSync Bridge and tap Unfreeze (Boox freezes newly installed apps by default — look for the snowflake badge).\n2. Open Apps → App Management (or App Freeze / Optimization), select Boox KOSync Bridge, disable Auto-Freeze, and allow Stay Active in Background.\n3. Ensure your books folder is indexed in Onyx Library → Library Settings → Select Folders → Rescan.</string>
+    <string name="btn_open_app_info">Open App Info / Boox Settings</string>
+    <string name="chk_boox_whitelist_label">I have unfrozen and whitelisted this app in Boox settings</string>
+
+    <string name="notification_status_checking">4. Persistent Notification (Android 13+): Checking…</string>
+    <string name="notification_status_allowed">4. Minimal Status Notification: ALLOWED</string>
+    <string name="notification_status_optional">4. Minimal Status Notification: OPTIONAL (recommended)</string>
+    <string name="btn_allow_notification">Allow Minimal Status Notification</string>
+
+    <string name="toast_settings_unavailable">Unable to open system settings screen</string>
 </resources>

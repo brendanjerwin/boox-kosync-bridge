@@ -39,5 +39,5 @@ jobs:
       - name: Verify generated contract is current
         run: python3 tools/generate_contract.py --check
 
-      - name: Run unit tests (incl. contract tests)
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit tests, coverage report, and Android lint
+        run: ./gradlew testDebugUnitTest jacocoTestReport lintDebug --stacktrace

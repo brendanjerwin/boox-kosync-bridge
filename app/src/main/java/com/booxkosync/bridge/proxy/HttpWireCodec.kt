@@ -1,12 +1,22 @@
 package com.booxkosync.bridge.proxy
 
+import com.booxkosync.bridge.domain.HttpStatus
 import com.booxkosync.bridge.kosync.KosyncProtocol
-import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.kosync.UpstreamOutcome
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+
+/**
+ * Typed HTTP/1.1 framing or syntax error thrown by [HttpWireCodec.readRequest],
+ * allowing [LoopbackProxyServer] to return an explicit `400`/`413` response
+ * rather than silently dropping the TCP connection.
+ */
+class HttpParseException(
+    val statusCode: Int,
+    message: String
+) : IOException(message)
 
 data class LocalHttpRequest(
     val method: String,
@@ -15,9 +25,33 @@ data class LocalHttpRequest(
     val headers: Map<String, String>,
     val body: ByteArray
 ) {
+    /**
+     * Case-insensitive header lookup. [HttpWireCodec.readRequest] normalizes
+     * all header keys to lowercase so lookups are O(1) without duplicate case variants.
+     */
     fun header(name: String): String? {
+        headers[name.lowercase()]?.let { return it }
         headers[name]?.let { return it }
         return headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LocalHttpRequest) return false
+        return method == other.method &&
+            target == other.target &&
+            httpVersion == other.httpVersion &&
+            headers == other.headers &&
+            body.contentEquals(other.body)
+    }
+
+    override fun hashCode(): Int {
+        var result = method.hashCode()
+        result = 31 * result + target.hashCode()
+        result = 31 * result + httpVersion.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
     }
 }
 
@@ -27,6 +61,23 @@ data class LocalHttpResponse(
     val headers: List<Pair<String, String>> = emptyList(),
     val body: ByteArray = ByteArray(0)
 ) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LocalHttpResponse) return false
+        return statusCode == other.statusCode &&
+            statusMessage == other.statusMessage &&
+            headers == other.headers &&
+            body.contentEquals(other.body)
+    }
+
+    override fun hashCode(): Int {
+        var result = statusCode
+        result = 31 * result + statusMessage.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
+    }
+
     companion object {
         fun json(
             statusCode: Int,
@@ -39,7 +90,7 @@ data class LocalHttpResponse(
             }
             return LocalHttpResponse(
                 statusCode = statusCode,
-                statusMessage = OkHttpUpstreamForwarder.defaultReasonPhrase(statusCode),
+                statusMessage = HttpStatus.reasonPhrase(statusCode),
                 headers = allHeaders,
                 body = jsonBody.toByteArray(Charsets.UTF_8)
             )
@@ -66,22 +117,22 @@ data class LocalHttpResponse(
  */
 object HttpWireCodec {
 
-    private const val MAX_HEADER_LINE_BYTES = 16 * 1024
-    private const val MAX_HEADER_COUNT = 128
-    private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+    internal const val MAX_HEADER_LINE_BYTES = 16 * 1024
+    internal const val MAX_HEADER_COUNT = 128
+    internal const val MAX_BODY_BYTES = 2 * 1024 * 1024
 
     fun readRequest(input: InputStream, output: OutputStream): LocalHttpRequest? {
         val requestLine = readAsciiLine(input) ?: return null
         if (requestLine.isEmpty()) return null
 
         val parts = requestLine.split(' ')
-        if (parts.size < 2) {
-            throw IOException("Malformed HTTP request line: $requestLine")
+        if (parts.size != 3 || parts[0].isBlank() || parts[1].isBlank() || !parts[2].startsWith("HTTP/")) {
+            throw HttpParseException(400, "Malformed HTTP request line")
         }
         val method = parts[0].trim().uppercase()
         val rawTarget = parts[1].trim()
         val target = normalizeRequestTarget(rawTarget)
-        val version = if (parts.size >= 3) parts[2].trim() else "HTTP/1.1"
+        val version = parts[2].trim()
 
         val headers = LinkedHashMap<String, String>()
         var headerCount = 0
@@ -90,38 +141,36 @@ object HttpWireCodec {
             if (line.isEmpty()) break
             headerCount++
             if (headerCount > MAX_HEADER_COUNT) {
-                throw IOException("Too many HTTP headers")
+                throw HttpParseException(400, "Too many HTTP headers")
             }
             val colonIdx = line.indexOf(':')
             if (colonIdx <= 0) continue
-            val name = line.substring(0, colonIdx).trim()
+            val name = line.substring(0, colonIdx).trim().lowercase()
+            if (name.isEmpty()) continue
             val value = line.substring(colonIdx + 1).trim()
             headers[name] = value
         }
 
-        val expectHeader = headers.entries
-            .firstOrNull { it.key.equals("Expect", ignoreCase = true) }
-            ?.value
+        val expectHeader = headers["expect"]
         if (expectHeader != null && expectHeader.contains("100-continue", ignoreCase = true)) {
             output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
             output.flush()
         }
 
-        val transferEncoding = headers.entries
-            .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
-            ?.value
-        val contentLengthHeader = headers.entries
-            .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-            ?.value
+        val transferEncoding = headers["transfer-encoding"]
+        val contentLengthHeader = headers["content-length"]
 
         val body: ByteArray = when {
             transferEncoding != null && transferEncoding.contains("chunked", ignoreCase = true) ->
                 readChunkedBody(input)
             contentLengthHeader != null -> {
                 val len = contentLengthHeader.toIntOrNull()
-                    ?: throw IOException("Invalid Content-Length: $contentLengthHeader")
-                if (len < 0 || len > MAX_BODY_BYTES) {
-                    throw IOException("Unsupported Content-Length: $len")
+                    ?: throw HttpParseException(400, "Invalid Content-Length: $contentLengthHeader")
+                if (len < 0) {
+                    throw HttpParseException(400, "Negative Content-Length: $len")
+                }
+                if (len > MAX_BODY_BYTES) {
+                    throw HttpParseException(413, "HTTP body exceeds limit ($len > $MAX_BODY_BYTES)")
                 }
                 readFixedLength(input, len)
             }
@@ -142,7 +191,7 @@ object HttpWireCodec {
         sb.append("HTTP/1.1 ")
             .append(response.statusCode)
             .append(' ')
-            .append(response.statusMessage)
+            .append(sanitizeHeaderText(response.statusMessage))
             .append("\r\n")
 
         var hasContentType = false
@@ -152,9 +201,10 @@ object HttpWireCodec {
                 continue
             }
             if (lower == "content-type") hasContentType = true
-            val safeName = name.replace("\r", "").replace("\n", "")
-            val safeValue = value.replace("\r", "").replace("\n", "")
-            sb.append(safeName).append(": ").append(safeValue).append("\r\n")
+            sb.append(sanitizeHeaderText(name))
+                .append(": ")
+                .append(sanitizeHeaderText(value))
+                .append("\r\n")
         }
 
         if (!hasContentType && response.body.isNotEmpty()) {
@@ -169,6 +219,9 @@ object HttpWireCodec {
         }
         output.flush()
     }
+
+    private fun sanitizeHeaderText(raw: String): String =
+        raw.replace("\r", "").replace("\n", "").replace("\u0000", "")
 
     private fun normalizeRequestTarget(rawTarget: String): String {
         if (rawTarget.startsWith("http://", ignoreCase = true) ||
@@ -199,11 +252,14 @@ object HttpWireCodec {
         val out = ByteArrayOutputStream()
         while (true) {
             val sizeLine = readAsciiLine(input)
-                ?: throw IOException("Unexpected EOF reading chunk size")
+                ?: throw HttpParseException(400, "Unexpected EOF reading chunk size")
             val hex = sizeLine.substringBefore(';').trim()
-            val chunkSize = hex.toIntOrNull(16)
-                ?: throw IOException("Invalid chunk size: $sizeLine")
-            if (chunkSize == 0) {
+            if (hex.isEmpty() || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                throw HttpParseException(400, "Invalid chunk size: $sizeLine")
+            }
+            val chunkSizeLong = hex.toLongOrNull(16)
+                ?: throw HttpParseException(413, "Chunk size exceeds limit: $sizeLine")
+            if (chunkSizeLong == 0L) {
                 // Consume optional trailing headers until blank line
                 while (true) {
                     val trailer = readAsciiLine(input) ?: break
@@ -211,10 +267,10 @@ object HttpWireCodec {
                 }
                 break
             }
-            if (out.size() + chunkSize > MAX_BODY_BYTES) {
-                throw IOException("Chunked HTTP body exceeds limit")
+            if (chunkSizeLong > (MAX_BODY_BYTES - out.size()).toLong()) {
+                throw HttpParseException(413, "Chunked HTTP body exceeds limit")
             }
-            val chunk = readFixedLength(input, chunkSize)
+            val chunk = readFixedLength(input, chunkSizeLong.toInt())
             out.write(chunk)
             // Consume CRLF terminating the chunk
             readAsciiLine(input)
@@ -241,7 +297,7 @@ object HttpWireCodec {
                 return String(bytes, 0, end, Charsets.ISO_8859_1)
             }
             if (out.size() >= MAX_HEADER_LINE_BYTES) {
-                throw IOException("HTTP header line too long")
+                throw HttpParseException(400, "HTTP header line too long")
             }
             out.write(b)
         }

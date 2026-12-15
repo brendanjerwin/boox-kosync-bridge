@@ -2,8 +2,13 @@ package com.booxkosync.bridge.queue
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
+import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.ProgressFraction
 
 /**
  * A durably queued KOSync progress PUT waiting to be delivered upstream.
@@ -15,69 +20,91 @@ import android.database.sqlite.SQLiteOpenHelper
  */
 data class QueuedUpdate(
     val id: Long,
-    val document: String,
+    val document: BookHash?,
     val requestBody: String,
     val acceptHeader: String?,
     val contentType: String?,
-    val percentage: Double?,
-    val createdAtMs: Long,
+    val percentage: ProgressFraction?,
+    val createdAt: EpochMillis,
     val attemptCount: Int,
     val lastError: String?
 )
 
 interface UpdateQueueStore {
     fun enqueueOrReplace(
-        document: String,
+        document: BookHash?,
         requestBody: String,
         acceptHeader: String?,
         contentType: String?,
-        percentage: Double?,
-        createdAtMs: Long,
+        percentage: ProgressFraction?,
+        createdAt: EpochMillis,
         initialError: String?
     ): Int
 
     fun listPending(): List<QueuedUpdate>
-    fun findLatestForDocument(document: String): QueuedUpdate?
+    fun findLatestForDocument(document: BookHash): QueuedUpdate?
+    fun containsId(id: Long): Boolean
     fun remove(id: Long): Int
-    fun removeByDocument(document: String): Int
+    fun removeByDocument(document: BookHash): Int
     fun recordAttemptFailure(id: Long, error: String)
     fun count(): Int
 }
 
 /**
- * Durable SQLite store-and-forward queue for KOSync progress PUT updates when
- * upstream is unreachable or rejects configured credentials. Coalesces multiple
- * offline updates per document hash so the latest progress for every book is
- * preserved and never dropped.
+ * Persisted per-document forward-only progress baseline.
  *
- * Schema v2 removes the unused v0.1.0 `auth_user` and `auth_key` columns
- * without dropping queued rows (preserving progress across in-place upgrades
- * from v0.1.0 while scrubbing any stored credentials at rest).
+ * Records the high-water [ProgressFraction] recently pulled (GET response
+ * served) or forwarded (successful PUT) for each [BookHash], persisted across
+ * app and device restarts. Prevents a fresh/restarted reader session (e.g.,
+ * Kobalt opened via launcher at 0% on the same `device_id`) from overwriting
+ * upstream reading progress with an older position.
  */
-class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
+interface ProgressBaselineStore {
+    fun getBaseline(document: BookHash): ProgressFraction?
+
+    /**
+     * Advances the stored baseline for [document] to `max(existing, percentage)`
+     * and returns the resulting baseline. Never lowers an existing baseline.
+     */
+    fun recordForwardProgress(
+        document: BookHash,
+        percentage: ProgressFraction,
+        updatedAt: EpochMillis
+    ): ProgressFraction
+}
+
+/**
+ * Durable SQLite store-and-forward queue and persisted progress-baseline store.
+ *
+ * - Coalesces multiple offline updates per validated [BookHash] so the latest
+ *   progress for every book is preserved and never dropped.
+ * - Persists per-document monotonic baselines in `progress_baselines` (schema v3)
+ *   across app restarts and device reboots.
+ * - Uses WAL mode and a process-wide singleton ([getInstance]) so the foreground
+ *   proxy service, WorkManager flusher, BroadcastReceiver, and UI share one
+ *   coordinated SQLite connection without `SQLiteDatabaseLockedException` races.
+ * - Schema v1 -> v2 removes v0.1.0 `auth_user`/`auth_key` columns non-destructively.
+ * - Schema v2 -> v3 adds `progress_baselines` non-destructively.
+ */
+class SqlitePendingUpdateStore internal constructor(
+    context: Context,
+    dbName: String = DB_NAME
+) : SQLiteOpenHelper(
     context.applicationContext,
-    DB_NAME,
+    dbName,
     null,
     DB_VERSION
-), UpdateQueueStore {
+), UpdateQueueStore, ProgressBaselineStore {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE $TABLE_PENDING (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                document TEXT NOT NULL,
-                request_body TEXT NOT NULL,
-                accept_header TEXT,
-                content_type TEXT,
-                percentage REAL,
-                created_at_ms INTEGER NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT
-            )
-            """.trimIndent()
-        )
+        db.execSQL(createPendingTableSql(TABLE_PENDING))
         db.execSQL("CREATE INDEX idx_pending_doc ON $TABLE_PENDING (document)")
+        db.execSQL(createBaselinesTableSql())
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -85,24 +112,11 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
             // Non-destructive v1 -> v2 migration: preserve the latest queued
             // progress per document from v0.1.0 while removing auth_user and
             // auth_key columns (and request_path) completely.
+            val tmpTable = "${TABLE_PENDING}_v2"
+            db.execSQL(createPendingTableSql(tmpTable))
             db.execSQL(
                 """
-                CREATE TABLE ${TABLE_PENDING}_v2 (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    document TEXT NOT NULL,
-                    request_body TEXT NOT NULL,
-                    accept_header TEXT,
-                    content_type TEXT,
-                    percentage REAL,
-                    created_at_ms INTEGER NOT NULL,
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT
-                )
-                """.trimIndent()
-            )
-            db.execSQL(
-                """
-                INSERT INTO ${TABLE_PENDING}_v2 (
+                INSERT INTO $tmpTable (
                     id, document, request_body, accept_header, content_type,
                     percentage, created_at_ms, attempt_count, last_error
                 )
@@ -119,43 +133,41 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
                 """.trimIndent()
             )
             db.execSQL("DROP TABLE $TABLE_PENDING")
-            db.execSQL("ALTER TABLE ${TABLE_PENDING}_v2 RENAME TO $TABLE_PENDING")
+            db.execSQL("ALTER TABLE $tmpTable RENAME TO $TABLE_PENDING")
             db.execSQL("CREATE INDEX idx_pending_doc ON $TABLE_PENDING (document)")
+        }
+        if (oldVersion < 3) {
+            db.execSQL(createBaselinesTableSql())
         }
     }
 
     @Synchronized
     override fun enqueueOrReplace(
-        document: String,
+        document: BookHash?,
         requestBody: String,
         acceptHeader: String?,
         contentType: String?,
-        percentage: Double?,
-        createdAtMs: Long,
+        percentage: ProgressFraction?,
+        createdAt: EpochMillis,
         initialError: String?
     ): Int {
         val db = writableDatabase
-        val normalizedDoc = document.lowercase()
-        db.beginTransaction()
-        try {
-            if (normalizedDoc.isNotBlank()) {
-                db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
+        db.transaction {
+            if (document != null) {
+                delete(TABLE_PENDING, "document = ?", arrayOf(document.value))
             }
 
             val values = ContentValues().apply {
-                put("document", normalizedDoc)
+                put("document", document?.value.orEmpty())
                 put("request_body", requestBody)
                 if (acceptHeader != null) put("accept_header", acceptHeader) else putNull("accept_header")
                 if (contentType != null) put("content_type", contentType) else putNull("content_type")
-                if (percentage != null && percentage.isFinite()) put("percentage", percentage) else putNull("percentage")
-                put("created_at_ms", createdAtMs)
+                if (percentage != null) put("percentage", percentage.value) else putNull("percentage")
+                put("created_at_ms", createdAt.value)
                 put("attempt_count", 0)
                 if (initialError != null) put("last_error", initialError) else putNull("last_error")
             }
-            db.insertOrThrow(TABLE_PENDING, null, values)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            insertOrThrow(TABLE_PENDING, null, values)
         }
         return countLocked(db)
     }
@@ -180,19 +192,28 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    override fun findLatestForDocument(document: String): QueuedUpdate? {
-        val normalizedDoc = document.lowercase()
+    override fun findLatestForDocument(document: BookHash): QueuedUpdate? {
         readableDatabase.query(
             TABLE_PENDING,
             COLUMNS,
             "document = ?",
-            arrayOf(normalizedDoc),
+            arrayOf(document.value),
             null,
             null,
             "created_at_ms DESC, id DESC",
             "1"
         ).use { c ->
             return if (c.moveToFirst()) readRow(c) else null
+        }
+    }
+
+    @Synchronized
+    override fun containsId(id: Long): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM $TABLE_PENDING WHERE id = ? LIMIT 1",
+            arrayOf(id.toString())
+        ).use { c ->
+            return c.moveToFirst()
         }
     }
 
@@ -204,12 +225,9 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    override fun removeByDocument(document: String): Int {
+    override fun removeByDocument(document: BookHash): Int {
         val db = writableDatabase
-        val normalizedDoc = document.lowercase()
-        if (normalizedDoc.isNotBlank()) {
-            db.delete(TABLE_PENDING, "document = ?", arrayOf(normalizedDoc))
-        }
+        db.delete(TABLE_PENDING, "document = ?", arrayOf(document.value))
         return countLocked(db)
     }
 
@@ -224,30 +242,122 @@ class SqlitePendingUpdateStore(context: Context) : SQLiteOpenHelper(
     @Synchronized
     override fun count(): Int = countLocked(readableDatabase)
 
+    @Synchronized
+    override fun getBaseline(document: BookHash): ProgressFraction? {
+        readableDatabase.query(
+            TABLE_BASELINES,
+            arrayOf("percentage"),
+            "document = ?",
+            arrayOf(document.value),
+            null,
+            null,
+            null,
+            "1"
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return null
+            return ProgressFraction.of(c.getDouble(0))
+        }
+    }
+
+    @Synchronized
+    override fun recordForwardProgress(
+        document: BookHash,
+        percentage: ProgressFraction,
+        updatedAt: EpochMillis
+    ): ProgressFraction {
+        val db = writableDatabase
+        return db.transaction {
+            val existing = query(
+                TABLE_BASELINES,
+                arrayOf("percentage"),
+                "document = ?",
+                arrayOf(document.value),
+                null,
+                null,
+                null,
+                "1"
+            ).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) ProgressFraction.of(c.getDouble(0)) else null
+            }
+
+            val next = if (existing != null && existing >= percentage) existing else percentage
+            if (existing == null || next > existing) {
+                val values = ContentValues().apply {
+                    put("document", document.value)
+                    put("percentage", next.value)
+                    put("updated_at_ms", updatedAt.value)
+                }
+                insertWithOnConflict(
+                    TABLE_BASELINES,
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+            next
+        }
+    }
+
     private fun countLocked(db: SQLiteDatabase): Int {
         db.rawQuery("SELECT COUNT(*) FROM $TABLE_PENDING", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
         }
     }
 
-    private fun readRow(c: android.database.Cursor): QueuedUpdate {
+    private fun readRow(c: Cursor): QueuedUpdate {
+        val rawDoc = c.getString(1)
+        val rawPct = if (c.isNull(5)) null else c.getDouble(5)
         return QueuedUpdate(
             id = c.getLong(0),
-            document = c.getString(1),
+            document = BookHash.parse(rawDoc),
             requestBody = c.getString(2),
             acceptHeader = if (c.isNull(3)) null else c.getString(3),
             contentType = if (c.isNull(4)) null else c.getString(4),
-            percentage = if (c.isNull(5)) null else c.getDouble(5),
-            createdAtMs = c.getLong(6),
+            percentage = rawPct?.let { ProgressFraction.of(it) },
+            createdAt = EpochMillis(c.getLong(6)),
             attemptCount = c.getInt(7),
             lastError = if (c.isNull(8)) null else c.getString(8)
         )
     }
 
     companion object {
-        private const val DB_NAME = "pending_kosync_updates.db"
-        private const val DB_VERSION = 2
-        private const val TABLE_PENDING = "pending_updates"
+        const val DB_NAME = "pending_kosync_updates.db"
+        const val DB_VERSION = 3
+        const val TABLE_PENDING = "pending_updates"
+        const val TABLE_BASELINES = "progress_baselines"
+
+        @Volatile
+        private var instance: SqlitePendingUpdateStore? = null
+
+        fun getInstance(context: Context): SqlitePendingUpdateStore {
+            return instance ?: synchronized(this) {
+                instance ?: SqlitePendingUpdateStore(context.applicationContext).also { instance = it }
+            }
+        }
+
+        internal fun createPendingTableSql(tableName: String): String =
+            """
+            CREATE TABLE $tableName (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document TEXT NOT NULL,
+                request_body TEXT NOT NULL,
+                accept_header TEXT,
+                content_type TEXT,
+                percentage REAL,
+                created_at_ms INTEGER NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            """.trimIndent()
+
+        internal fun createBaselinesTableSql(): String =
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_BASELINES (
+                document TEXT PRIMARY KEY,
+                percentage REAL NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
 
         private val COLUMNS = arrayOf(
             "id",

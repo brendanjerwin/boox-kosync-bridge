@@ -5,6 +5,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileNotFoundException
 
 class PartialMd5HasherTest {
 
@@ -39,24 +40,32 @@ class PartialMd5HasherTest {
         for ((size, expected) in vectors) {
             val file = writePatternFile("vec_$size.bin", size)
             val actual = PartialMd5Hasher.computePartialMd5(file)
-            assertEquals("Mismatch for P($size)", expected, actual)
+            assertEquals("Mismatch for P($size)", expected, actual.value)
         }
     }
 
     @Test
     fun emptyFileReturnsMd5OfEmptyBytes() {
         val file = tempFolder.newFile("empty.bin")
-        assertEquals("d41d8cd98f00b204e9800998ecf8427e", PartialMd5Hasher.computePartialMd5(file))
+        assertEquals("d41d8cd98f00b204e9800998ecf8427e", PartialMd5Hasher.computePartialMd5(file).value)
+    }
+
+    @Test(expected = FileNotFoundException::class)
+    fun missingFileThrowsFileNotFoundException() {
+        PartialMd5Hasher.computePartialMd5(File(tempFolder.root, "does-not-exist.epub"))
     }
 
     @Test
     fun md5HexUsesLowercaseUtf8ForPasswordKey() {
         assertEquals("5ebe2294ecd0e0f08eab7690d2a6ee69", PartialMd5Hasher.md5Hex("secret"))
+        assertEquals("d41d8cd98f00b204e9800998ecf8427e", PartialMd5Hasher.md5Hex(""))
+        assertEquals("d41d8cd98f00b204e9800998ecf8427e", PartialMd5Hasher.md5Hex(ByteArray(0)))
     }
 
     @Test
     fun filenameMd5HashesBasenameOnly() {
         val expected = PartialMd5Hasher.md5Hex("Dune.epub")
-        assertEquals(expected, PartialMd5Hasher.computeFilenameMd5("/storage/emulated/0/Books/Dune.epub"))
+        assertEquals(expected, PartialMd5Hasher.computeFilenameMd5("/storage/emulated/0/Books/Dune.epub").value)
+        assertEquals(expected, PartialMd5Hasher.computeFilenameMd5("Dune.epub").value)
     }
 }

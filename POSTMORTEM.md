@@ -561,10 +561,15 @@ ruling:
   v0.1.2's residual risk. The remaining unpinned items are unchanged from the
   Residual risk section above.
 
-## Follow-ups (v0.1.4)
+## Follow-ups (v0.1.5)
+
+*(Note: v0.1.4 shipped a full codebase hardening pass — persisted forward-only
+progress baseline guard for the same-device Kobalt regression incident,
+codebase-wide defaults audit, typed domain models, concurrency/wire/Onyx/lint
+fixes, and JaCoCo/Robolectric coverage expansion; see [REVIEW.md](REVIEW.md).)*
 
 - **Explicit verification of Kobalt / KOReader optional document metadata
-  pass-through.** Verified from primary sources for v0.1.4 pickup:
+  pass-through.** Verified from primary sources for v0.1.5 pickup:
   - *Kobalt* (`nicoverbruggen/kobalt @ 288a2bdb`: `src/sync/kosync_progress.h:25-28`,
     `src/sync/kosync_progress.cpp:126-154`, `src/sync/kosync.cpp:618-619`,
     and Android worker `KosyncWork.java:164-170`): when opt-in
@@ -584,10 +589,10 @@ ruling:
     (`KosyncProxyEngine.handlePutProgress` sending `request.body` verbatim)
     and the offline queue (`SqlitePendingUpdateStore` storing raw
     `request_body` text without re-serialization) already preserve unknown
-    fields; v0.1.4 will add explicit direct + offline-queued byte-for-byte
+    fields; v0.1.5 will add explicit direct + offline-queued byte-for-byte
     pass-through tests and contract coverage for `metadata` and arbitrary
     unknown fields.
-  - **Mandatory live verification requirement for v0.1.4:** do NOT rely
+  - **Mandatory live verification requirement for v0.1.5:** do NOT rely
     only on local stubs. Run `LiveGrimmoryHarness` (extended with metadata
     payloads on both direct and offline-queued paths) against the real
     Grimmory server using the saved KOReader-sync credentials in

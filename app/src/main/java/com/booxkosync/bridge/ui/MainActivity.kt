@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -25,13 +24,16 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.work.ExistingWorkPolicy
 import com.booxkosync.bridge.R
 import com.booxkosync.bridge.data.ConfigStore
-import com.booxkosync.bridge.hash.PartialMd5Hasher
+import com.booxkosync.bridge.domain.BaseUrlParseResult
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.KosyncAuthKey
+import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.kosync.AuthTestResult
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
-import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.OnyxBookSyncWriter
 import com.booxkosync.bridge.onyx.OnyxMetadataStore
@@ -41,7 +43,9 @@ import com.booxkosync.bridge.queue.UpstreamFlushWorker
 import com.booxkosync.bridge.service.KosyncProxyService
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Single-screen high-contrast monochrome configuration and status screen tailored for Boox e-ink.
@@ -86,11 +90,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnGrantNotifications: Button
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        runOnUiThread { refreshStatusCard() }
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                refreshStatusCard()
+            }
+        }
     }
 
     private val serviceStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (isFinishing || isDestroyed) return
             refreshProxyCard()
             refreshStatusCard()
         }
@@ -117,7 +126,6 @@ class MainActivity : AppCompatActivity() {
         loadConfigIntoInputs()
         wireButtons()
 
-        // Auto-start the loopback listener if enabled in config and not yet running
         if (configStore.getConfig().proxyEnabled && !KosyncProxyService.isRunning.get()) {
             KosyncProxyService.start(this)
         }
@@ -152,6 +160,15 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun runIo(block: () -> Unit) {
+        if (ioExecutor.isShutdown) return
+        try {
+            ioExecutor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            // Activity is tearing down; safely ignore late work submission.
+        }
     }
 
     private fun bindViews() {
@@ -190,16 +207,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadConfigIntoInputs() {
         val cfg = configStore.getConfig()
-        edtUpstreamUrl.setText(cfg.upstreamUrl)
+        edtUpstreamUrl.setText(cfg.upstreamUrl?.value.orEmpty())
         edtUsername.setText(cfg.username)
         edtSyncPassword.setText("")
-        edtSyncPassword.hint = if (cfg.hasAuthKey) {
-            "Saved (MD5 stored — leave blank to keep)"
-        } else {
-            "Enter KOReader-sync password"
-        }
-        edtListenPort.setText(cfg.listenPort.toString())
+        refreshPasswordHint(cfg.hasAuthKey)
+        edtListenPort.setText(String.format(Locale.US, "%d", cfg.listenPort.value))
         chkBooxWhitelistDone.isChecked = cfg.booxWhitelistConfirmed
+    }
+
+    private fun refreshPasswordHint(hasAuthKey: Boolean) {
+        edtSyncPassword.setHint(
+            if (hasAuthKey) R.string.hint_sync_password_saved else R.string.hint_sync_password_enter
+        )
     }
 
     private fun wireButtons() {
@@ -215,13 +234,13 @@ class MainActivity : AppCompatActivity() {
             val port = activeOrConfiguredPort()
             val url = "http://127.0.0.1:$port"
             val clipboard = getSystemService(ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(ClipData.newPlainText("Boox KOSync Proxy URL", url))
-            Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+            clipboard?.setPrimaryClip(ClipData.newPlainText(getString(R.string.clipboard_label_proxy_url), url))
+            Toast.makeText(this, getString(R.string.toast_copied_url, url), Toast.LENGTH_SHORT).show()
         }
 
         btnFlushQueue.setOnClickListener {
             UpstreamFlushWorker.enqueue(this, ExistingWorkPolicy.REPLACE)
-            Toast.makeText(this, "Queued flush scheduled (runs when connected)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.toast_flush_scheduled), Toast.LENGTH_SHORT).show()
         }
 
         btnSaveConfig.setOnClickListener {
@@ -260,53 +279,58 @@ class MainActivity : AppCompatActivity() {
         val rawUrl = edtUpstreamUrl.text.toString().trim()
         val username = edtUsername.text.toString().trim()
         val password = edtSyncPassword.text.toString()
-        val port = edtListenPort.text.toString().trim().toIntOrNull()
+        val port = ListenPort.parseUserPort(edtListenPort.text.toString())
 
-        if (port == null || port !in ConfigStore.MIN_PORT..ConfigStore.MAX_PORT) {
-            showConfigFeedback("Port must be between ${ConfigStore.MIN_PORT} and ${ConfigStore.MAX_PORT}.")
-            return
-        }
-
-        if (rawUrl.isNotEmpty() && !rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
-            showConfigFeedback("Upstream URL must start with https:// or http://")
+        if (port == null) {
+            showConfigFeedback(
+                getString(R.string.feedback_port_range, ListenPort.MIN_USER_PORT, ListenPort.MAX_USER_PORT)
+            )
             return
         }
 
         // Normalize protocol-level accidents only (whitespace, trailing slash,
         // pasted KOSync endpoint suffixes like /users/auth); never rewrite
         // arbitrary server paths or probe server brands.
-        val normalizedUrl = KosyncProtocol.normalizeBaseUrl(rawUrl)
+        val parsedUrl: BaseUrl? = when (val result = BaseUrl.parse(rawUrl)) {
+            is BaseUrlParseResult.Empty -> null
+            is BaseUrlParseResult.Invalid -> {
+                showConfigFeedback(result.reason)
+                return
+            }
+            is BaseUrlParseResult.Valid -> result.url
+        }
 
         configStore.saveSettings(
-            upstreamUrl = normalizedUrl,
+            upstreamUrl = parsedUrl,
             username = username,
             newPlaintextPassword = password.ifEmpty { null },
             listenPort = port
         )
 
-        if (normalizedUrl != rawUrl) {
-            edtUpstreamUrl.setText(normalizedUrl)
+        val normalizedText = parsedUrl?.value.orEmpty()
+        if (normalizedText != rawUrl) {
+            edtUpstreamUrl.setText(normalizedText)
         }
 
         // Never leave plaintext password lingering in the input field once hashed
         edtSyncPassword.setText("")
-        edtSyncPassword.hint = if (configStore.getConfig().hasAuthKey) {
-            "Saved (MD5 stored — leave blank to keep)"
-        } else {
-            "Enter KOReader-sync password"
-        }
+        refreshPasswordHint(configStore.getConfig().hasAuthKey)
 
         KosyncProxyService.restart(this)
 
-        ioExecutor.execute {
-            val queued = runCatching { SqlitePendingUpdateStore(this).use { it.count() } }.getOrDefault(0)
-            if (queued > 0 && normalizedUrl.isNotEmpty()) {
+        runIo {
+            val queued = runCatching { SqlitePendingUpdateStore.getInstance(this).count() }.getOrNull()
+            if (queued != null && queued > 0 && parsedUrl != null) {
                 UpstreamFlushWorker.enqueue(this, ExistingWorkPolicy.REPLACE)
             }
         }
 
-        val httpWarn = if (normalizedUrl.startsWith("http://")) " (Note: cleartext HTTP)" else ""
-        showConfigFeedback("Saved and restarted proxy on 127.0.0.1:$port$httpWarn")
+        val httpWarn = if (parsedUrl?.isCleartextHttp == true) {
+            getString(R.string.feedback_cleartext_http_note)
+        } else {
+            ""
+        }
+        showConfigFeedback(getString(R.string.feedback_saved_restarted, port.value, httpWarn))
         refreshProxyCard()
     }
 
@@ -314,37 +338,37 @@ class MainActivity : AppCompatActivity() {
         val url = edtUpstreamUrl.text.toString().trim()
         val username = edtUsername.text.toString().trim()
         val enteredPassword = edtSyncPassword.text.toString()
-        val authKey = if (enteredPassword.isNotEmpty()) {
-            PartialMd5Hasher.md5Hex(enteredPassword)
+        val authKey: KosyncAuthKey? = if (enteredPassword.isNotEmpty()) {
+            KosyncAuthKey.fromPlaintextPassword(enteredPassword)
         } else {
             configStore.getConfig().authKey
         }
 
         if (url.isBlank()) {
-            showConfigFeedback("Enter an upstream KOSync server URL first.")
+            showConfigFeedback(getString(R.string.feedback_enter_url_first))
             return
         }
-        if (username.isBlank() || authKey.isBlank()) {
-            showConfigFeedback("Enter username and KOReader-sync password to test ${GeneratedKosyncContract.AUTH_PATH}.")
+        if (username.isBlank() || authKey == null) {
+            showConfigFeedback(getString(R.string.feedback_enter_creds_to_test, GeneratedKosyncContract.AUTH_PATH))
             return
         }
 
         btnTestUpstream.isEnabled = false
-        showConfigFeedback("Testing GET ${GeneratedKosyncContract.AUTH_PATH} against $url…")
+        showConfigFeedback(getString(R.string.feedback_testing_upstream, GeneratedKosyncContract.AUTH_PATH, url))
 
-        ioExecutor.execute {
+        runIo {
             val result = OkHttpUpstreamForwarder.verifyCredentials(url, username, authKey)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 btnTestUpstream.isEnabled = true
                 when (result) {
                     is AuthTestResult.Success -> {
-                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it) }
-                        showConfigFeedback("OK: ${result.detail}")
+                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it.value) }
+                        showConfigFeedback(getString(R.string.feedback_test_ok, result.detail))
                     }
                     is AuthTestResult.Failure -> {
-                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it) }
-                        showConfigFeedback("Failed: ${result.message}")
+                        result.normalizedBaseUrl?.let { edtUpstreamUrl.setText(it.value) }
+                        showConfigFeedback(getString(R.string.feedback_test_failed, result.message))
                     }
                 }
             }
@@ -360,76 +384,70 @@ class MainActivity : AppCompatActivity() {
         val running = KosyncProxyService.isRunning.get()
         val port = activeOrConfiguredPort()
         if (running) {
-            txtProxyStatus.text = "Status: RUNNING on 127.0.0.1:$port"
-            btnToggleProxy.text = "Stop Proxy"
+            txtProxyStatus.text = getString(R.string.status_running, port)
+            btnToggleProxy.setText(R.string.btn_stop_proxy)
         } else {
-            txtProxyStatus.text = "Status: STOPPED (configured port $port)"
-            btnToggleProxy.text = "Start Proxy"
+            txtProxyStatus.text = getString(R.string.status_stopped_configured, port)
+            btnToggleProxy.setText(R.string.btn_start_proxy)
         }
-        txtReaderEndpointHint.text =
-            "Point reader app (Kobalt / KOReader) KOSync server URL to: http://127.0.0.1:$port"
+        txtReaderEndpointHint.text = getString(R.string.reader_endpoint_hint, port)
     }
 
     private fun refreshStatusCard() {
         val status = configStore.getStatus()
-        txtLastSyncTime.text = if (status.lastSyncTimeMs > 0L) {
+        val lastSync = status.lastSyncTime
+        txtLastSyncTime.text = if (lastSync != null) {
             val formatted = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
-                .format(Date(status.lastSyncTimeMs))
-            "Last sync: $formatted"
+                .format(Date(lastSync.value))
+            getString(R.string.last_sync_time, formatted)
         } else {
-            "Last sync: Never"
+            getString(R.string.last_sync_never)
         }
 
         txtLastForwarded.text = if (status.lastForwardedSummary.isNotBlank()) {
-            "Last forwarded: ${status.lastForwardedSummary}"
+            getString(R.string.last_forwarded_value, status.lastForwardedSummary)
         } else {
-            "Last forwarded: None yet"
+            getString(R.string.last_forwarded_none)
         }
 
         txtQueuedCount.text = if (status.queuedCount > 0) {
-            "Queued updates: ${status.queuedCount} (retrying via WorkManager when online)"
+            getString(R.string.queued_updates_retrying, status.queuedCount)
         } else {
-            "Queued updates: 0"
+            getString(R.string.queued_updates_zero)
         }
         btnFlushQueue.isEnabled = status.queuedCount > 0
 
         txtLastError.text = if (status.lastError.isNotBlank()) {
-            "Last error: ${status.lastError}"
+            getString(R.string.last_error_value, status.lastError)
         } else {
-            "Last error: None"
+            getString(R.string.last_error_none)
         }
     }
 
     private fun refreshSetupChecklist() {
         val hasStorage = OnyxBookSyncWriter.hasAllFilesAccess(this)
-        txtStoragePermStatus.text = if (hasStorage) {
-            "1. All Files Access: GRANTED"
-        } else {
-            "1. All Files Access: REQUIRED"
-        }
+        txtStoragePermStatus.setText(
+            if (hasStorage) R.string.storage_status_granted else R.string.storage_status_required
+        )
         btnGrantStorage.isEnabled = !hasStorage
-        btnGrantStorage.text = if (hasStorage) "All Files Access Granted" else "Grant All Files Access"
+        btnGrantStorage.setText(
+            if (hasStorage) R.string.btn_storage_granted else R.string.btn_grant_storage
+        )
 
         val pm = getSystemService(PowerManager::class.java)
         val batteryExempt = pm?.isIgnoringBatteryOptimizations(packageName) == true
-        txtBatteryOptStatus.text = if (batteryExempt) {
-            "2. Android Battery Optimization: EXEMPT"
-        } else {
-            "2. Android Battery Optimization: RESTRICTED (action needed)"
-        }
+        txtBatteryOptStatus.setText(
+            if (batteryExempt) R.string.battery_status_exempt else R.string.battery_status_restricted
+        )
         btnBatteryExemption.isEnabled = !batteryExempt
-        btnBatteryExemption.text = if (batteryExempt) {
-            "Battery Optimization Exempted"
-        } else {
-            "Exempt from Battery Optimization"
-        }
+        btnBatteryExemption.setText(
+            if (batteryExempt) R.string.btn_battery_exempted else R.string.btn_battery_exempt
+        )
 
         val booxDone = configStore.getConfig().booxWhitelistConfirmed
-        txtBooxFreezeStatus.text = if (booxDone) {
-            "3. Boox App Freeze & Background Whitelist: CONFIRMED"
-        } else {
-            "3. Boox App Freeze & Background Whitelist: ACTION REQUIRED"
-        }
+        txtBooxFreezeStatus.setText(
+            if (booxDone) R.string.boox_freeze_confirmed else R.string.boox_freeze_action_required
+        )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             sectionNotifications.visibility = View.VISIBLE
@@ -437,11 +455,9 @@ class MainActivity : AppCompatActivity() {
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            txtNotificationStatus.text = if (notifGranted) {
-                "4. Minimal Status Notification: ALLOWED"
-            } else {
-                "4. Minimal Status Notification: OPTIONAL (recommended)"
-            }
+            txtNotificationStatus.setText(
+                if (notifGranted) R.string.notification_status_allowed else R.string.notification_status_optional
+            )
             btnGrantNotifications.isEnabled = !notifGranted
         } else {
             sectionNotifications.visibility = View.GONE
@@ -449,24 +465,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkOnyxProviderAsync() {
-        ioExecutor.execute {
+        runIo {
             val result = OnyxMetadataStore(this).queryIndexedBooks()
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 txtOnyxStatus.text = when (result) {
                     is OnyxQueryResult.Success ->
-                        "Onyx Library provider: Reachable (${result.books.size} indexed books)"
+                        resources.getQuantityString(
+                            R.plurals.onyx_provider_reachable,
+                            result.books.size,
+                            result.books.size
+                        )
                     is OnyxQueryResult.Unavailable ->
-                        "Onyx Library provider: ${result.reason}"
+                        getString(R.string.onyx_provider_unavailable, result.reason)
                 }
             }
         }
     }
 
     private fun syncActualQueueCountAsync() {
-        ioExecutor.execute {
+        runIo {
             val actualCount = runCatching {
-                SqlitePendingUpdateStore(this).use { it.count() }
-            }.getOrDefault(0)
+                SqlitePendingUpdateStore.getInstance(this).count()
+            }.getOrNull() ?: return@runIo
             if (actualCount != configStore.getStatus().queuedCount) {
                 configStore.updateQueuedCount(actualCount)
             }
@@ -477,7 +498,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val appIntent = Intent(
                 Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:$packageName")
+                "package:$packageName".toUri()
             )
             val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
             launchWithFallback(appIntent, fallbackIntent)
@@ -490,7 +511,7 @@ class MainActivity : AppCompatActivity() {
     private fun requestBatteryOptimizationExemption() {
         val directIntent = Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-            Uri.parse("package:$packageName")
+            "package:$packageName".toUri()
         )
         val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
         launchWithFallback(directIntent, fallbackIntent)
@@ -499,7 +520,7 @@ class MainActivity : AppCompatActivity() {
     private fun openAppDetailsSettings() {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:$packageName")
+            "package:$packageName".toUri()
         )
         val fallback = Intent(Settings.ACTION_SETTINGS)
         launchWithFallback(intent, fallback)
@@ -512,13 +533,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 startActivity(fallback)
             } catch (_: Exception) {
-                Toast.makeText(this, "Unable to open system settings screen", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_settings_unavailable), Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun activeOrConfiguredPort(): Int {
-        val live = KosyncProxyService.activePort.get()
-        return if (live > 0) live else configStore.getConfig().listenPort
+        return KosyncProxyService.activePort.get() ?: configStore.getConfig().listenPort.value
     }
 }

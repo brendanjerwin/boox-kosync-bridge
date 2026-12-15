@@ -1,5 +1,14 @@
 package com.booxkosync.bridge.kosync
 
+import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.DeviceId
+import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
+import com.booxkosync.bridge.domain.OnyxReadingStatus
+import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.WireBookHash
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -8,6 +17,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KosyncProtocolTest {
+
+    private fun pct(v: Double): ProgressFraction = requireNotNull(ProgressFraction.of(v))
 
     @Test
     fun parseProgressPayloadHandlesStandardPutBody() {
@@ -24,99 +35,178 @@ class KosyncProtocolTest {
 
         val payload = KosyncProtocol.parseProgressPayload(json)
         assertNotNull(payload)
-        assertEquals("59d481d168cca6267322f150c5f6a2a3", payload!!.document)
-        assertEquals(0.4213, payload.percentage!!, 1e-6)
-        assertEquals(1790006348L, payload.timestampSeconds)
+        assertEquals("59d481d168cca6267322f150c5f6a2a3", payload!!.document.value)
+        assertEquals(0.4213, payload.percentage!!.value, 1e-6)
+        assertEquals(EpochSeconds.ofPositive(1790006348L), payload.timestamp)
         assertEquals("BOOX Go 7 (Kobalt)", payload.device)
+        assertEquals(DeviceId.ofOrNull("1A2B3C4D5E6F"), payload.deviceId)
     }
 
     @Test
-    fun parseProgressPayloadHandlesGrimmoryNullProgressWithPercentage() {
+    fun parseProgressPayloadNeverSubstitutesSilentZeroDefaultsForMissingOrInvalidFields() {
+        val missingPct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","progress":"p1"}""")!!
+        assertNull("missing percentage must parse as null, never 0.0", missingPct.percentage)
+
+        val nullPct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":null}""")!!
+        assertNull("null percentage must parse as null, never 0.0", nullPct.percentage)
+
+        val nonNumericPct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":"not-a-number"}""")!!
+        assertNull("non-numeric percentage must parse as null, never 0.0", nonNumericPct.percentage)
+
+        val boolPct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":true}""")!!
+        assertNull("boolean percentage must parse as null, never 0.0", boolPct.percentage)
+
+        val outOfRangePct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":1.5}""")!!
+        assertNull("percentage > 1.0 must parse as null", outOfRangePct.percentage)
+
+        val negativePct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":-0.1}""")!!
+        assertNull("negative percentage must parse as null", negativePct.percentage)
+
+        // Stringified numeric values still parse accurately
+        val stringPct = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":"0.75","timestamp":"1700000000"}""")!!
+        assertEquals(0.75, stringPct.percentage!!.value, 1e-9)
+        assertEquals(1700000000L, stringPct.timestamp!!.value)
+
+        // Explicit 0 parses as ProgressFraction.ZERO (distinct from null)
+        val explicitZero = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0}""")!!
+        assertEquals(ProgressFraction.ZERO, explicitZero.percentage)
+        assertFalse(explicitZero.percentage!!.isPositive)
+
+        // Zero or negative timestamp must be null, never 0L
+        val zeroTs = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0.5,"timestamp":0}""")!!
+        assertNull(zeroTs.timestamp)
+    }
+
+    @Test
+    fun parseProgressPayloadHandlesGrimmoryNullProgressWithPercentageAndFallbackDoc() {
         val json = """{"document":"abc123","progress":null,"percentage":0.55,"timestamp":1700000000}"""
         val payload = KosyncProtocol.parseProgressPayload(json)
         assertNotNull(payload)
         assertNull(payload!!.progress)
-        assertEquals(0.55, payload.percentage!!, 1e-6)
+        assertEquals(0.55, payload.percentage!!.value, 1e-6)
+
+        val fallbackDoc = BookHash.parse("deadbeef")!!
+        val withoutDocField = KosyncProtocol.parseProgressPayload("""{"percentage":0.55}""", fallbackDocument = fallbackDoc)
+        assertEquals(fallbackDoc, withoutDocField!!.document)
     }
 
     @Test
-    fun parseProgressPayloadReturnsNullForEmptyAbsentResponses() {
-        assertNull(KosyncProtocol.parseProgressPayload("{}"))
+    fun parseProgressPayloadReturnsNullForEmptyAbsentOrInvalidDocumentResponses() {
+        assertNull(KosyncProtocol.parseProgressPayload(GeneratedKosyncContract.NO_PROGRESS_BODY))
         assertNull(KosyncProtocol.parseProgressPayload("[]"))
         assertNull(KosyncProtocol.parseProgressPayload(""))
         assertNull(KosyncProtocol.parseProgressPayload("not json"))
+        assertNull(KosyncProtocol.parseProgressPayload("""{"document":"../evil","percentage":0.5}"""))
+        assertNull(KosyncProtocol.parseProgressPayload("""{"percentage":0.5}"""))
     }
 
     @Test
-    fun mapPercentageToOnyxCoversReadingFinishedAndZero() {
-        assertNull(KosyncProtocol.mapPercentageToOnyx(null, 1700000000L, nowMs = 999L))
-        assertNull(KosyncProtocol.mapPercentageToOnyx(0.0, 1700000000L, nowMs = 999L))
+    fun mapPercentageToOnyxCoversReadingFinishedZeroAndNullableTimestamp() {
+        val now = EpochMillis(999L)
+        assertNull(KosyncProtocol.mapPercentageToOnyx(null, now))
+        assertNull(KosyncProtocol.mapPercentageToOnyx(ProgressFraction.ZERO, now))
 
-        val tiny = KosyncProtocol.mapPercentageToOnyx(0.002, 1700000000L, nowMs = 999L)!!
-        assertEquals(KosyncProtocol.STATUS_READING, tiny.readingStatus)
+        val tiny = KosyncProtocol.mapPercentageToOnyx(pct(0.002), EpochMillis(1700000000_000L))!!
+        assertEquals(OnyxReadingStatus.READING, tiny.readingStatus)
         assertEquals("1/100", tiny.progressText)
-        assertEquals(1700000000_000L, tiny.lastAccessMs)
+        assertEquals(EpochMillis(1700000000_000L), tiny.lastAccess)
 
-        val mid = KosyncProtocol.mapPercentageToOnyx(0.426, null, nowMs = 12345L)!!
-        assertEquals(KosyncProtocol.STATUS_READING, mid.readingStatus)
+        val mid = KosyncProtocol.mapPercentageToOnyx(pct(0.426), null)!!
+        assertEquals(OnyxReadingStatus.READING, mid.readingStatus)
         assertEquals("42/100", mid.progressText)
-        assertEquals(12345L, mid.lastAccessMs)
+        assertNull("unknown lastAccess must remain null, never fabricated", mid.lastAccess)
 
-        val nearEnd = KosyncProtocol.mapPercentageToOnyx(0.994, 1700000001L)!!
-        assertEquals(KosyncProtocol.STATUS_READING, nearEnd.readingStatus)
+        val nearEnd = KosyncProtocol.mapPercentageToOnyx(pct(0.994), EpochMillis(1700000001_000L))!!
+        assertEquals(OnyxReadingStatus.READING, nearEnd.readingStatus)
         assertEquals("99/100", nearEnd.progressText)
 
-        val finished = KosyncProtocol.mapPercentageToOnyx(0.995, 1700000002L)!!
-        assertEquals(KosyncProtocol.STATUS_FINISHED, finished.readingStatus)
+        val finished = KosyncProtocol.mapPercentageToOnyx(pct(0.995), EpochMillis(1700000002_000L))!!
+        assertEquals(OnyxReadingStatus.FINISHED, finished.readingStatus)
         assertEquals("1/1", finished.progressText)
     }
 
     @Test
     fun percentageConversionTruncatesToMatchKobaltAcrossBoundariesAndExactFractions() {
-        // Explicit truncation boundaries: 0.895 -> 89, 0.8999 -> 89, 0.90 -> 90
-        assertEquals("89/100", KosyncProtocol.mapPercentageToOnyx(0.895, 1700000000L)!!.progressText)
-        assertEquals("89%", KosyncProtocol.formatPercentLabel(0.895))
+        assertEquals("89/100", KosyncProtocol.mapPercentageToOnyx(pct(0.895), EpochMillis(1_000L))!!.progressText)
+        assertEquals("89%", KosyncProtocol.formatPercentLabel(pct(0.895)))
 
-        assertEquals("89/100", KosyncProtocol.mapPercentageToOnyx(0.8999, 1700000000L)!!.progressText)
-        assertEquals("89%", KosyncProtocol.formatPercentLabel(0.8999))
+        assertEquals("89/100", KosyncProtocol.mapPercentageToOnyx(pct(0.8999), EpochMillis(1_000L))!!.progressText)
+        assertEquals("89%", KosyncProtocol.formatPercentLabel(pct(0.8999)))
 
-        assertEquals("90/100", KosyncProtocol.mapPercentageToOnyx(0.90, 1700000000L)!!.progressText)
-        assertEquals("90%", KosyncProtocol.formatPercentLabel(0.90))
+        assertEquals("90/100", KosyncProtocol.mapPercentageToOnyx(pct(0.90), EpochMillis(1_000L))!!.progressText)
+        assertEquals("90%", KosyncProtocol.formatPercentLabel(pct(0.90)))
 
-        // IEEE-754 binary64 pitfall fractions (where double * 100.0 underflows by 1 ulp,
-        // e.g. 29/50 == 0.58 -> 57.99999999999999): must still yield exact Kobalt percents.
+        // IEEE-754 binary64 pitfall fractions (29/50 == 0.58 -> 57.99999999999999)
         for ((fraction, expected) in listOf(0.29 to 29, 0.57 to 57, (29.0 / 50.0) to 58)) {
-            assertEquals("$expected/100", KosyncProtocol.mapPercentageToOnyx(fraction, 1700000000L)!!.progressText)
-            assertEquals("$expected%", KosyncProtocol.formatPercentLabel(fraction))
+            assertEquals("$expected/100", KosyncProtocol.mapPercentageToOnyx(pct(fraction), EpochMillis(1_000L))!!.progressText)
+            assertEquals("$expected%", KosyncProtocol.formatPercentLabel(pct(fraction)))
         }
 
         // Clamping & threshold preservation
-        assertEquals("1/100", KosyncProtocol.mapPercentageToOnyx(0.002, 1700000000L)!!.progressText)
-        assertEquals("0%", KosyncProtocol.formatPercentLabel(0.002))
+        assertEquals("1/100", KosyncProtocol.mapPercentageToOnyx(pct(0.002), EpochMillis(1_000L))!!.progressText)
+        assertEquals("0%", KosyncProtocol.formatPercentLabel(pct(0.002)))
 
-        assertEquals("99/100", KosyncProtocol.mapPercentageToOnyx(0.994, 1700000000L)!!.progressText)
-        assertEquals("99%", KosyncProtocol.formatPercentLabel(0.994))
+        assertEquals("99/100", KosyncProtocol.mapPercentageToOnyx(pct(0.994), EpochMillis(1_000L))!!.progressText)
+        assertEquals("99%", KosyncProtocol.formatPercentLabel(pct(0.994)))
 
-        val atThreshold = KosyncProtocol.mapPercentageToOnyx(0.995, 1700000000L)!!
-        assertEquals(KosyncProtocol.STATUS_FINISHED, atThreshold.readingStatus)
+        val atThreshold = KosyncProtocol.mapPercentageToOnyx(pct(0.995), EpochMillis(1_000L))!!
+        assertEquals(OnyxReadingStatus.FINISHED, atThreshold.readingStatus)
         assertEquals("1/1", atThreshold.progressText)
-        assertEquals("99%", KosyncProtocol.formatPercentLabel(0.995))
+        assertEquals("99%", KosyncProtocol.formatPercentLabel(pct(0.995)))
 
-        val atFull = KosyncProtocol.mapPercentageToOnyx(1.0, 1700000000L)!!
-        assertEquals(KosyncProtocol.STATUS_FINISHED, atFull.readingStatus)
+        val atFull = KosyncProtocol.mapPercentageToOnyx(ProgressFraction.FULL, EpochMillis(1_000L))!!
+        assertEquals(OnyxReadingStatus.FINISHED, atFull.readingStatus)
         assertEquals("1/1", atFull.progressText)
-        assertEquals("100%", KosyncProtocol.formatPercentLabel(1.0))
+        assertEquals("100%", KosyncProtocol.formatPercentLabel(ProgressFraction.FULL))
 
         assertEquals("?%", KosyncProtocol.formatPercentLabel(null))
-        assertEquals("?%", KosyncProtocol.formatPercentLabel(Double.NaN))
+        assertEquals("0%", KosyncProtocol.formatPercentLabel(ProgressFraction.ZERO))
     }
 
     @Test
-    fun authResponseValidationSupportsReferenceAndGrimmory() {
+    fun authResponseValidationSupportsReferenceAndUsernameShapesAndRejectsInvalid() {
         assertTrue(KosyncProtocol.isAuthResponseValid(200, """{"authorized":"OK"}""", "reader-user"))
         assertTrue(KosyncProtocol.isAuthResponseValid(200, """{"username":"reader-user"}""", "reader-user"))
         assertFalse(KosyncProtocol.isAuthResponseValid(200, """{"username":"other"}""", "reader-user"))
+        assertFalse(KosyncProtocol.isAuthResponseValid(200, """{"status":"ok"}""", "reader-user"))
+        assertFalse(KosyncProtocol.isAuthResponseValid(200, "[]", "reader-user"))
+        assertFalse(KosyncProtocol.isAuthResponseValid(200, "", "reader-user"))
+        assertFalse(KosyncProtocol.isAuthResponseValid(200, "not-json", "reader-user"))
         assertFalse(KosyncProtocol.isAuthResponseValid(401, """{"authorized":"OK"}""", "reader-user"))
+    }
+
+    @Test
+    fun jsonMessageAndQueuedPayloadHelpersProduceValidJson() {
+        val msg = KosyncProtocol.jsonMessage("Bad \"quote\" \\ slash\nnewline")
+        assertEquals("Bad \"quote\" \\ slash\nnewline", JSONObject(msg).getString("message"))
+
+        val enriched = KosyncProtocol.enrichQueuedPayloadForGet(
+            """{"document":"abc","percentage":0.4}""",
+            EpochMillis(1700000000_000L)
+        )
+        assertEquals(1700000000L, JSONObject(enriched).getLong("timestamp"))
+
+        // Existing timestamp is preserved, not overwritten
+        val preserved = KosyncProtocol.enrichQueuedPayloadForGet(
+            """{"document":"abc","percentage":0.4,"timestamp":12345}""",
+            EpochMillis(1700000000_000L)
+        )
+        assertEquals(12345L, JSONObject(preserved).getLong("timestamp"))
+
+        // Malformed body returned unchanged without throwing
+        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochMillis(1_000L)))
+
+        val ack = KosyncProtocol.formatPutAck(BookHash.parse("abc")!!, EpochSeconds.ofPositive(99L)!!)
+        assertEquals("abc", JSONObject(ack).getString("document"))
+        assertEquals(99L, JSONObject(ack).getLong("timestamp"))
+
+        assertTrue(KosyncProtocol.isRetryableUpstreamStatus(429))
+        assertTrue(KosyncProtocol.isRetryableUpstreamStatus(500))
+        assertTrue(KosyncProtocol.isRetryableUpstreamStatus(503))
+        assertFalse(KosyncProtocol.isRetryableUpstreamStatus(401))
+        assertTrue(KosyncProtocol.isAuthRejectedStatus(401))
+        assertTrue(KosyncProtocol.isAuthRejectedStatus(403))
+        assertFalse(KosyncProtocol.isAuthRejectedStatus(404))
     }
 
     @Test
@@ -128,18 +218,17 @@ class KosyncProtocolTest {
 
         assertEquals(
             "59d481d168cca6267322f150c5f6a2a3",
-            KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")
+            KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")!!.value
         )
         assertEquals(
             "59D481D168CCA6267322F150C5F6A2A3",
-            KosyncProtocol.extractRawDocumentFromGetProgressPath("/api/koreader/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")
+            KosyncProtocol.extractWireDocumentFromGetProgressPath("/api/koreader/syncs/progress/59D481D168CCA6267322F150C5F6A2A3")!!.raw
         )
         assertEquals(
             "/syncs/progress/abc123",
-            KosyncProtocol.buildGetProgressPath("abc123")
+            KosyncProtocol.buildGetProgressPath(WireBookHash.parse("abc123")!!)
         )
 
-        // Reject missing segment, nested slashes, traversal, and invalid characters
         assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress"))
         assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/.."))
         assertNull(KosyncProtocol.extractDocumentFromGetProgressPath("/syncs/progress/."))
@@ -152,7 +241,7 @@ class KosyncProtocolTest {
 
         assertEquals(
             "https://books.example.com/api/koreader/syncs/progress",
-            KosyncProtocol.buildUpstreamUrl("https://books.example.com/api/koreader/", "/syncs/progress")
+            KosyncProtocol.buildUpstreamUrl(BaseUrl.parseOrNull("https://books.example.com/api/koreader/")!!, "/syncs/progress")
         )
     }
 
@@ -168,9 +257,8 @@ class KosyncProtocolTest {
             KosyncProtocol.normalizeBaseUrl("https://host.example/api/koreader/syncs/progress/59d481d168cca6267322f150c5f6a2a3")
         )
         assertEquals("https://host.example", KosyncProtocol.normalizeBaseUrl("https://host.example/healthcheck"))
+        assertEquals("", KosyncProtocol.normalizeBaseUrl("   "))
 
-        // Arbitrary server paths (and even wrong paths like /api/kosync or /api/v1)
-        // stay verbatim — zero server-brand rewriting.
         assertEquals("https://host.example/custom-sync", KosyncProtocol.normalizeBaseUrl("https://host.example/custom-sync/"))
         assertEquals("https://host.example/api/kosync", KosyncProtocol.normalizeBaseUrl("https://host.example/api/kosync/"))
         assertEquals("https://host.example/api/v1", KosyncProtocol.normalizeBaseUrl("https://host.example/api/v1"))
