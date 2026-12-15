@@ -85,6 +85,8 @@ GRIMMORY_FILES = {
     "auth_check_filter": "backend/src/main/java/org/booklore/config/security/filter/AuthenticationCheckFilter.java",
     "security_config": "backend/src/main/java/org/booklore/config/security/SecurityConfig.java",
     "progress_dto": "backend/src/main/java/org/booklore/model/dto/progress/KoreaderProgress.java",
+    "application_yaml": "backend/src/main/resources/application.yaml",
+    "build_gradle": "backend/build.gradle.kts",
     "index_html": "frontend/src/index.html",
 }
 
@@ -105,6 +107,7 @@ KOBALT_FILES = {
     "progress": "src/sync/kosync_progress.cpp",
     "navigator": "src/reading/document_navigator.cpp",
     "reading_progress": "src/reading/reading_progress.cpp",
+    "android_worker": "src/hosts/android/app/src/org/kobalt/android/KosyncWork.java",
 }
 
 # Test-only fixture account. The stub "stores" MD5(fixture password) exactly
@@ -378,6 +381,39 @@ def main() -> int:
         if expected_field not in dto_fields:
             raise _fail(f"Grimmory KoreaderProgress DTO field {expected_field!r}", "private <type> <name>;")
 
+    # Grimmory metadata / unknown-field disposition on PUT and GET:
+    # 1. KoreaderProgress has no metadata field and no @JsonIgnoreProperties(ignoreUnknown = false).
+    # 2. Spring Boot 4 + Jackson 3 (tools.jackson.core:jackson-databind) defaults
+    #    DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES to false, and application.yaml
+    #    does not enable fail-on-unknown-properties: true -> unknown PUT fields (including
+    #    optional "metadata") are accepted and silently ignored on PUT.
+    # 3. KoreaderController.getProgress returns ResponseEntity<KoreaderProgress> assembled by
+    #    KoreaderService.getProgress via KoreaderProgress.builder() -> GET emits strictly dto_fields.
+    require(
+        'tools.jackson.core:jackson-databind',
+        g["build_gradle"],
+        "Grimmory using Jackson 3 databind (FAIL_ON_UNKNOWN_PROPERTIES defaults to false)",
+    )
+    if re.search(r'fail-on-unknown-properties\s*:\s*true', g["application_yaml"], re.IGNORECASE):
+        raise SystemExit(
+            "ERROR: Grimmory application.yaml enabled fail-on-unknown-properties: true; "
+            "metadata pass-through contract must be re-evaluated."
+        )
+    if re.search(r'ignoreUnknown\s*=\s*false', g["progress_dto"]):
+        raise SystemExit(
+            "ERROR: Grimmory KoreaderProgress set @JsonIgnoreProperties(ignoreUnknown = false); "
+            "metadata pass-through contract must be re-evaluated."
+        )
+    require(
+        "return KoreaderProgress.builder()",
+        get_progress_block,
+        "Grimmory getProgress building KoreaderProgress DTO exclusively",
+    )
+    grimmory_accepts_unknown_put_fields = True
+    grimmory_stores_metadata = "metadata" in dto_fields
+    grimmory_get_emits_metadata = "metadata" in dto_fields
+    require_equal(grimmory_stores_metadata, False, "Grimmory KoreaderProgress metadata field absence")
+
     # Credential derivation + Spring Security filter chain
     require("Md5Util.md5Hex(rawPassword)", g["user_service"], "Grimmory storing Md5Util.md5Hex(rawPassword)")
     require("setPasswordMD5(md5Password)", g["user_service"], "Grimmory saving passwordMD5")
@@ -486,6 +522,39 @@ def main() -> int:
         "GET progress path template (KOReader api.json vs Grimmory)",
     )
 
+    # Optional metadata object wire shape from KOReader (api.json + main.lua + KOSyncClient.lua)
+    kr_optional_params = methods["update_progress"].get("optional_params", [])
+    if len(kr_optional_params) != 1:
+        raise _fail("KOReader update_progress optional_params", "optional_params = ['metadata']")
+    metadata_field = kr_optional_params[0]
+    if metadata_field not in methods["update_progress"].get("payload", []):
+        raise _fail("KOReader update_progress payload containing metadata", metadata_field)
+    require_pattern(
+        rf'function KOSyncClient:update_progress\b.*?{re.escape(metadata_field)}\s*=\s*{re.escape(metadata_field)}',
+        kr["client"],
+        "KOReader KOSyncClient:update_progress forwarding optional metadata field",
+        re.DOTALL,
+    )
+    kr_get_metadata_block = extract(
+        r'(function KOSync:getMetadata\(\).*?\nend)',
+        kr["main"],
+        "KOReader KOSync:getMetadata() function",
+        re.DOTALL,
+    )
+    kr_send_metadata_setting = extract(
+        r'if\s+not\s+self\.settings\.(\w+)\s+then\s+return\s+end',
+        kr_get_metadata_block,
+        "KOReader opt-in send_metadata setting check",
+    )
+    kr_metadata_table = extract_brace_block(
+        r'return\s*\{',
+        kr_get_metadata_block,
+        "KOReader getMetadata return table",
+    )
+    kr_metadata_subfields = re.findall(r'^\s*(\w+)\s*=', kr_metadata_table, re.MULTILINE)
+    if not kr_metadata_subfields:
+        raise _fail("KOReader getMetadata subfield names", "field = ...")
+
     # =========================================================================
     # 3. Extract & cross-check reference koreader-sync-server protocol
     # =========================================================================
@@ -546,6 +615,37 @@ def main() -> int:
         "Kobalt parseProgress treating empty {} as valid no-progress (found=false)",
     )
     no_progress_body = "{}"
+
+    # Reference koreader-sync-server metadata / unknown-field disposition:
+    # update_progress reads only known scalar fields from self.request.body and ignores
+    # extra top-level JSON keys (never rejects or stores metadata); get_progress reads
+    # only those 5 Redis fields + document (never emits metadata).
+    ref_update_block = extract(
+        r'(function SyncsController:update_progress\(\).*?\nend)',
+        ref_srv["controller"],
+        "reference server update_progress body",
+        re.DOTALL,
+    )
+    ref_get_block = extract(
+        r'(function SyncsController:get_progress\(\).*?\nend)',
+        ref_srv["controller"],
+        "reference server get_progress body",
+        re.DOTALL,
+    )
+    ref_update_body_fields = re.findall(r'self\.request\.body\.(\w+)', ref_update_block)
+    require_equal(
+        ref_update_body_fields,
+        ["document", "percentage", "progress", "device", "device_id"],
+        "reference server update_progress body fields (ignores unknown keys)",
+    )
+    if metadata_field in ref_update_block or metadata_field in ref_get_block:
+        raise SystemExit(
+            "ERROR: reference koreader-sync-server now references metadata; "
+            "re-derive its metadata disposition."
+        )
+    ref_server_accepts_unknown_put_fields = True
+    ref_server_stores_metadata = False
+    ref_server_get_emits_metadata = False
 
     # =========================================================================
     # 4. Cross-check Kobalt client acceptance contract
@@ -610,6 +710,66 @@ def main() -> int:
         "Kobalt pageProgressPercent truncating page ratio to integer percent",
     )
 
+    # Kobalt optional metadata wire shape — cross-checked across BOTH Qt C++
+    # (kosync_progress.cpp + kosync.cpp) AND Android WorkManager worker (KosyncWork.java)
+    # against KOReader (api.json + main.lua).
+    kb_encode_block = extract_brace_block(
+        r'QJsonObject\s+encodeProgress\([^{]+\{',
+        kb["progress"],
+        "Kobalt detail::encodeProgress body",
+        re.DOTALL,
+    )
+    kb_metadata_field = extract(
+        r'if\s*\(!fields\.isEmpty\(\)\)\s+object\["([^"]+)"\]\s*=\s*fields;',
+        kb_encode_block,
+        "Kobalt encodeProgress non-empty metadata nesting",
+        re.DOTALL,
+    )
+    kb_metadata_subfields = re.findall(r'fields\["([^"]+)"\]\s*=', kb_encode_block)
+    require_equal(kb_metadata_field, metadata_field, "metadata top-level key (Kobalt C++ vs KOReader)")
+    require_equal(kb_metadata_subfields, kr_metadata_subfields, "metadata subfields (Kobalt C++ vs KOReader)")
+    kb_send_metadata_setting = extract(
+        r'sendMetadata_\s*=\s*object\.value\("([^"]+)"\)\.toBool\(false\);',
+        kb["kosync"],
+        "Kobalt opt-in send_metadata setting key",
+    )
+    require_equal(kb_send_metadata_setting, kr_send_metadata_setting, "send_metadata setting key (Kobalt vs KOReader)")
+    require(
+        "sendMetadata_ ? &metadata : nullptr",
+        kb["kosync"],
+        "Kobalt gating metadata upload on opt-in sendMetadata_",
+    )
+    # Cross-check Kobalt Android KosyncWork.java matches C++ and KOReader
+    kb_android_setting, kb_android_job_key = extract_groups(
+        r'account\.optBoolean\("([^"]+)",\s*false\)\s*&&\s*job\.has\("([^"]+)"\)',
+        kb["android_worker"],
+        "Kobalt Android KosyncWork opt-in send_metadata check",
+    )
+    require_equal(kb_android_setting, kr_send_metadata_setting, "send_metadata setting (Kobalt Android vs KOReader)")
+    require_equal(kb_android_job_key, metadata_field, "metadata job key (Kobalt Android vs KOReader)")
+    kb_android_fields_raw = extract(
+        r'for\s*\(String\s+field\s*:\s*new\s+String\[\]\s*\{\s*([^}]+)\}\)',
+        kb["android_worker"],
+        "Kobalt Android KosyncWork metadata subfield list",
+    )
+    kb_android_subfields = re.findall(r'"([^"]+)"', kb_android_fields_raw)
+    require_equal(kb_android_subfields, kr_metadata_subfields, "metadata subfields (Kobalt Android vs KOReader)")
+    require(
+        f'if (metadata.length() != 0) upload.put("{metadata_field}", metadata);',
+        kb["android_worker"],
+        "Kobalt Android KosyncWork omitting empty metadata object",
+    )
+    # Verify Kobalt parseProgress does not require or read metadata on GET
+    kb_parse_block = extract_brace_block(
+        r'bool\s+parseProgress\([^{]+\{',
+        kb["progress"],
+        "Kobalt parseProgress body",
+        re.DOTALL,
+    )
+    if f'"{metadata_field}"' in kb_parse_block:
+        raise SystemExit("ERROR: Kobalt parseProgress unexpectedly references metadata on GET")
+    metadata_omitted_when_empty = True
+
     # =========================================================================
     # 5. Fixture + known-answer vectors (independent MD5 implementation)
     # =========================================================================
@@ -663,6 +823,9 @@ def main() -> int:
     test = TEST_TEMPLATE
     test_replacements = {
         "@@GRIMMORY_REF@@": grimmory_ref,
+        "@@KOREADER_REF@@": KOREADER_PINNED_REF,
+        "@@SYNC_SERVER_REF@@": SYNC_SERVER_PINNED_REF,
+        "@@KOBALT_REF@@": KOBALT_PINNED_REF,
         "@@ROUTE_PREFIX@@": kotlin_escape(route_prefix),
         "@@GRIMMORY_HTML_TITLE@@": kotlin_escape(grimmory_html_title),
         "@@AUTH_PATH@@": kotlin_escape(auth_path),
@@ -681,6 +844,16 @@ def main() -> int:
         "@@FIXTURE_MD5@@": fixture_md5,
         "@@KAT_LINES@@": kat_lines,
         "@@DTO_FIELDS@@": ", ".join(f'"{kotlin_escape(name)}"' for name in dto_fields),
+        "@@GRIMMORY_ACCEPTS_UNKNOWN_PUT_FIELDS@@": str(grimmory_accepts_unknown_put_fields).lower(),
+        "@@GRIMMORY_STORES_METADATA@@": str(grimmory_stores_metadata).lower(),
+        "@@GRIMMORY_GET_EMITS_METADATA@@": str(grimmory_get_emits_metadata).lower(),
+        "@@METADATA_FIELD@@": kotlin_escape(metadata_field),
+        "@@SEND_METADATA_SETTING@@": kotlin_escape(kb_send_metadata_setting),
+        "@@METADATA_SUBFIELDS@@": ", ".join(f'"{kotlin_escape(name)}"' for name in kb_metadata_subfields),
+        "@@METADATA_OMITTED_WHEN_EMPTY@@": str(metadata_omitted_when_empty).lower(),
+        "@@REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS@@": str(ref_server_accepts_unknown_put_fields).lower(),
+        "@@REF_SERVER_STORES_METADATA@@": str(ref_server_stores_metadata).lower(),
+        "@@REF_SERVER_GET_EMITS_METADATA@@": str(ref_server_get_emits_metadata).lower(),
     }
     for token, value in test_replacements.items():
         if token not in test:
@@ -802,8 +975,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 //   - Unknown books (GrimmoryStubDispatcher.unknownDocuments) return 404;
 //     known books with no stored progress return 404 with Grimmory's
 //     extracted "No progress found" shape.
-//   - GET progress responses are assembled from stored PUT fields using
-//     exactly the extracted DTO field names.
+//   - PUT progress accepts unknown JSON fields (including optional "metadata")
+//     without rejecting, mirroring Grimmory's Jackson 3 deserialization config;
+//     GET progress responses are assembled from stored PUT fields using
+//     strictly the extracted DTO field names (never emitting metadata).
 // ============================================================================
 
 object GrimmoryContract {
@@ -828,6 +1003,16 @@ object GrimmoryContract {
     /** KoreaderProgress DTO field names, in declaration order. */
     val PROGRESS_FIELDS: List<String> = listOf(@@DTO_FIELDS@@)
 
+    /**
+     * Verified metadata / unknown-field disposition on Grimmory:
+     * Jackson 3 defaults FAIL_ON_UNKNOWN_PROPERTIES to false (and application.yaml
+     * does not override it), so PUT accepts and ignores unknown fields such as
+     * "metadata"; KoreaderProgress has no metadata field, so GET never emits it.
+     */
+    const val ACCEPTS_UNKNOWN_PUT_FIELDS = @@GRIMMORY_ACCEPTS_UNKNOWN_PUT_FIELDS@@
+    const val STORES_METADATA = @@GRIMMORY_STORES_METADATA@@
+    const val GET_EMITS_METADATA = @@GRIMMORY_GET_EMITS_METADATA@@
+
     /** Test-only fixture account, as the stub "stores" it server-side. */
     const val FIXTURE_USERNAME = "@@FIXTURE_USERNAME@@"
     const val FIXTURE_PASSWORD = "@@FIXTURE_PASSWORD@@"
@@ -845,6 +1030,34 @@ object GrimmoryContract {
     val MD5_KNOWN_ANSWERS: List<Pair<String, String>> = listOf(
         @@KAT_LINES@@
     )
+}
+
+/**
+ * Counterparty metadata wire-shape and server-disposition contract extracted
+ * across Kobalt (C++ encodeProgress + Android KosyncWork), KOReader
+ * (api.json + main.lua + KOSyncClient.lua), and reference koreader-sync-server
+ * (syncs_controller.lua).
+ *
+ * Test-fixture only: production code handles "metadata" and all other unknown
+ * JSON fields completely opaquely (byte-for-byte forwarding with zero
+ * metadata special-casing).
+ */
+object KosyncMetadataContract {
+    const val KOBALT_SOURCE_REPO = "nicoverbruggen/kobalt"
+    const val KOBALT_SOURCE_REF = "@@KOBALT_REF@@"
+    const val KOREADER_SOURCE_REPO = "koreader/koreader"
+    const val KOREADER_SOURCE_REF = "@@KOREADER_REF@@"
+    const val SYNC_SERVER_SOURCE_REPO = "koreader/koreader-sync-server"
+    const val SYNC_SERVER_SOURCE_REF = "@@SYNC_SERVER_REF@@"
+
+    const val METADATA_FIELD = "@@METADATA_FIELD@@"
+    const val SEND_METADATA_SETTING = "@@SEND_METADATA_SETTING@@"
+    val METADATA_SUBFIELDS: List<String> = listOf(@@METADATA_SUBFIELDS@@)
+    const val METADATA_OMITTED_WHEN_EMPTY = @@METADATA_OMITTED_WHEN_EMPTY@@
+
+    const val REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS = @@REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS@@
+    const val REF_SERVER_STORES_METADATA = @@REF_SERVER_STORES_METADATA@@
+    const val REF_SERVER_GET_EMITS_METADATA = @@REF_SERVER_GET_EMITS_METADATA@@
 }
 
 /**

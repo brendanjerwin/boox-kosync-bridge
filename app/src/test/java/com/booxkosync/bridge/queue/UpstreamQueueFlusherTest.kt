@@ -424,4 +424,31 @@ class UpstreamQueueFlusherTest {
             assertTrue(status.getStatus().lastError.contains("not configured"))
         }
     }
+
+    @Test
+    fun flushesMetadataAndArbitraryUnknownFieldsByteForByte() {
+        val queue = InMemoryUpdateQueueStore()
+        val baselines = InMemoryProgressBaselineStore()
+        val rawBody = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/p[15]/text().0","percentage":0.65,"device":"Kobalt","device_id":"d1","metadata":{"filename":"Café/Dune.epub","title":"Dune","authors":"Frank Herbert"},"custom_extra":{"nested":[1,2.50,null],"flag":true}}"""
+        queue.enqueueOrReplace(
+            document = hash("59d481d168cca6267322f150c5f6a2a3"),
+            requestBody = rawBody,
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
+            contentType = "application/json; charset=utf-8",
+            percentage = pct(0.65),
+            createdAt = EpochMillis(1000L),
+            initialError = "offline"
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"progress updated"}"""))
+
+        val status = InMemorySyncStatusRecorder()
+        val cfg = provider()
+        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+            val flusher = UpstreamQueueFlusher(cfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
+            assertEquals(FlushOutcome.AllFlushed(1), flusher.flushAll(skipIfBusy = false))
+            val req = server.takeRequest()
+            assertEquals(rawBody, req.body.readUtf8())
+            assertEquals(pct(0.65), baselines.getBaseline(hash("59d481d168cca6267322f150c5f6a2a3")))
+        }
+    }
 }

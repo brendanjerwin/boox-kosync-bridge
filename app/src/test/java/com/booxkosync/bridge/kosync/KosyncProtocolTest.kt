@@ -288,4 +288,54 @@ class KosyncProtocolTest {
             }
         }
     }
+
+    @Test
+    fun parseProgressPayloadIgnoresMetadataAndArbitraryUnknownFieldsWithoutSideEffects() {
+        val raw = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/DocFragment[4]/body/p[9]/text().0","percentage":0.425,"device":"Boox Go 7","device_id":"dev-1","metadata":{"filename":"Dune (1965).epub","title":"Dune","authors":"Frank Herbert"},"custom_extra":{"nested":[1,2.5,null],"flag":true,"path":"a/b/c"}}"""
+        val parsed = KosyncProtocol.parseProgressPayload(raw)
+        assertNotNull(parsed)
+        assertEquals("59d481d168cca6267322f150c5f6a2a3", parsed!!.document.value)
+        assertEquals(0.425, parsed.percentage!!.value, 1e-9)
+        assertEquals("/body/DocFragment[4]/body/p[9]/text().0", parsed.progress)
+        assertEquals("Boox Go 7", parsed.device)
+        assertEquals("dev-1", parsed.deviceId!!.value)
+        assertNull(parsed.timestamp)
+    }
+
+    @Test
+    fun enrichQueuedPayloadForGetPreservesMetadataAndUnknownFieldsByteForByte() {
+        // 1. Standard PUT without timestamp: splices "timestamp" before closing '}'
+        //    without re-serializing ANY existing bytes (preserving key order,
+        //    unescaped '/', trailing decimal zero '0.50', UTF-8, metadata, and unknown fields).
+        val noTs = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/p[12]/text().0","percentage":0.50,"device":"Boox","device_id":"d1","metadata":{"filename":"Café/村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"unknown_obj":{"k":"a/b/c","nums":[1,2.50,null],"ok":true},"unknown_scalar":"v1"}"""
+        val enriched = KosyncProtocol.enrichQueuedPayloadForGet(noTs, EpochMillis(1_790_005_000_000L))
+        assertEquals(
+            noTs.removeSuffix("}") + ""","timestamp":1790005000}""",
+            enriched
+        )
+        val parsed = JSONObject(enriched)
+        assertEquals(1_790_005_000L, parsed.getLong("timestamp"))
+        assertEquals("Café/村上春樹.epub", parsed.getJSONObject("metadata").getString("filename"))
+        assertEquals("Kafka on the Shore", parsed.getJSONObject("metadata").getString("title"))
+        assertEquals("Haruki Murakami", parsed.getJSONObject("metadata").getString("authors"))
+        assertEquals("a/b/c", parsed.getJSONObject("unknown_obj").getString("k"))
+        assertEquals("v1", parsed.getString("unknown_scalar"))
+
+        // 2. PUT that already carries a non-null timestamp: returned 100% verbatim (zero re-serialization).
+        val withTs = """{"z_custom":"keep-order","timestamp":1700000123,"document":"abc","progress":"/body/p[1]","percentage":0.50,"metadata":{"title":"Dune"}}"""
+        assertEquals(withTs, KosyncProtocol.enrichQueuedPayloadForGet(withTs, EpochMillis(1_790_005_000_000L)))
+
+        // 3. PUT with explicit "timestamp": null replaces timestamp in-place without duplicate keys,
+        //    still retaining metadata and all unknown fields.
+        val nullTs = """{"document":"abc","percentage":0.5,"timestamp":null,"metadata":{"filename":"Dune.epub"},"extra":[1,2]}"""
+        val enrichedNullTs = KosyncProtocol.enrichQueuedPayloadForGet(nullTs, EpochMillis(1_790_005_000_000L))
+        val parsedNullTs = JSONObject(enrichedNullTs)
+        assertEquals(1_790_005_000L, parsedNullTs.getLong("timestamp"))
+        assertEquals("Dune.epub", parsedNullTs.getJSONObject("metadata").getString("filename"))
+        assertEquals(2, parsedNullTs.getJSONArray("extra").length())
+
+        // 4. Empty JSON object and invalid JSON handled cleanly.
+        assertEquals("""{"timestamp":1790005000}""", KosyncProtocol.enrichQueuedPayloadForGet("{}", EpochMillis(1_790_005_000_000L)))
+        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochMillis(1_790_005_000_000L)))
+    }
 }

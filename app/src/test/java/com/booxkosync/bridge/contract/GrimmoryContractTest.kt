@@ -5,6 +5,7 @@ import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
+import com.booxkosync.bridge.domain.WireBookHash
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.AuthTestResult
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
@@ -17,6 +18,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,6 +52,17 @@ class GrimmoryContractTest {
     }
 
     private fun baseUrl(): String = server.url(GrimmoryContract.ROUTE_PREFIX).toString()
+
+    private fun configuredProvider(): BridgeConfigProvider = object : BridgeConfigProvider {
+        override fun getConfig() = BridgeConfig(
+            upstreamUrl = BaseUrl.parseOrNull(baseUrl()),
+            username = GrimmoryContract.FIXTURE_USERNAME,
+            authKey = fixtureKey,
+            listenPort = ListenPort.ephemeral(),
+            proxyEnabled = true,
+            booxWhitelistConfirmed = true
+        )
+    }
 
     @Test
     fun appMd5DerivationMatchesGrimmoryKnownAnswersIncludingUtf8() {
@@ -299,5 +312,80 @@ class GrimmoryContractTest {
         assertTrue("expected Success after stripping /users/auth, got $result", result is AuthTestResult.Success)
         assertEquals(expectedNormalized, (result as AuthTestResult.Success).normalizedBaseUrl!!.value)
         assertEquals(1, dispatcher.recordedRequests.size)
+    }
+
+    @Test
+    fun generatedMetadataContractPinsCounterpartyShapesAndDispositions() {
+        // Kobalt (C++ + Android) & KOReader wire shape extracted by tools/generate_contract.py
+        assertEquals("metadata", KosyncMetadataContract.METADATA_FIELD)
+        assertEquals("send_metadata", KosyncMetadataContract.SEND_METADATA_SETTING)
+        assertEquals(listOf("filename", "title", "authors"), KosyncMetadataContract.METADATA_SUBFIELDS)
+        assertTrue(KosyncMetadataContract.METADATA_OMITTED_WHEN_EMPTY)
+
+        // Upstream server dispositions extracted from Grimmory and reference koreader-sync-server
+        assertTrue(GrimmoryContract.ACCEPTS_UNKNOWN_PUT_FIELDS)
+        assertFalse(GrimmoryContract.STORES_METADATA)
+        assertFalse(GrimmoryContract.GET_EMITS_METADATA)
+        assertFalse(GrimmoryContract.PROGRESS_FIELDS.contains(KosyncMetadataContract.METADATA_FIELD))
+
+        assertTrue(KosyncMetadataContract.REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS)
+        assertFalse(KosyncMetadataContract.REF_SERVER_STORES_METADATA)
+        assertFalse(KosyncMetadataContract.REF_SERVER_GET_EMITS_METADATA)
+    }
+
+    @Test
+    fun metadataAndUnknownFieldsArriveByteForByteAtGrimmoryStubAndGetOmitsMetadata() {
+        val docHash = "99887766554433221100aabbccddeeff"
+        val payloads = listOf(
+            // All three Kobalt/KOReader metadata fields + arbitrary unknown fields
+            """{"document":"$docHash","progress":"/body/p[10]/text().0","percentage":0.42,"device":"Kobalt","device_id":"kobalt-boox","metadata":{"filename":"Dune (1965).epub","title":"Dune","authors":"Frank Herbert"},"custom_extension":{"version":2,"tags":["sci-fi","classic"]}}""",
+            // Metadata subset: filename + title only (no authors)
+            """{"document":"$docHash","progress":"/body/p[12]/text().0","percentage":0.45,"device":"Kobalt","device_id":"kobalt-boox","metadata":{"filename":"Dune (1965).epub","title":"Dune"}}""",
+            // Metadata subset: single field (title only, non-ASCII UTF-8) + unknown scalar
+            """{"document":"$docHash","progress":"/body/p[15]/text().0","percentage":0.48,"device":"KOReader","device_id":"kr-boox","metadata":{"title":"Café — 村上春樹"},"x_opaque_flag":true}"""
+        )
+
+        OkHttpUpstreamForwarder(configuredProvider()).use { forwarder ->
+            for (rawBody in payloads) {
+                val putOutcome = forwarder.forward(
+                    UpstreamRequest(
+                        method = "PUT",
+                        pathAndQuery = GeneratedKosyncContract.PROGRESS_PUT_PATH,
+                        accept = GeneratedKosyncContract.ACCEPT_V1,
+                        contentType = KosyncProtocol.CONTENT_TYPE_JSON,
+                        body = rawBody.toByteArray(Charsets.UTF_8)
+                    )
+                )
+                assertTrue("Grimmory stub must accept unknown/metadata PUT fields", putOutcome is UpstreamOutcome.HttpResponse)
+                val putResp = putOutcome as UpstreamOutcome.HttpResponse
+                assertEquals(200, putResp.statusCode)
+                assertEquals(
+                    GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE,
+                    JSONObject(putResp.body.toString(Charsets.UTF_8)).getString("status")
+                )
+
+                val recorded = dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)
+                assertEquals(
+                    "PUT body carrying metadata/unknown fields must arrive upstream byte-for-byte identical",
+                    rawBody,
+                    recorded?.body?.clone()?.readUtf8()
+                )
+            }
+
+            // Grimmory GET returns strictly KoreaderProgress DTO fields (never emits metadata or unknown keys)
+            val getOutcome = forwarder.forward(
+                UpstreamRequest(
+                    method = "GET",
+                    pathAndQuery = KosyncProtocol.buildGetProgressPath(WireBookHash.parse(docHash)!!),
+                    accept = GeneratedKosyncContract.ACCEPT_V1
+                )
+            ) as UpstreamOutcome.HttpResponse
+            assertEquals(200, getOutcome.statusCode)
+            val getJson = JSONObject(getOutcome.body.toString(Charsets.UTF_8))
+            assertEquals(docHash, getJson.getString("document"))
+            assertEquals(0.48, getJson.getDouble("percentage"), 1e-6)
+            assertFalse("Grimmory GET must not emit metadata", getJson.has(KosyncMetadataContract.METADATA_FIELD))
+            assertFalse("Grimmory GET must not emit unknown fields", getJson.has("x_opaque_flag"))
+        }
     }
 }

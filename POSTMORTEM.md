@@ -561,43 +561,134 @@ ruling:
   v0.1.2's residual risk. The remaining unpinned items are unchanged from the
   Residual risk section above.
 
-## Follow-ups (v0.1.5)
+## Addendum (v0.1.5) — Kobalt / KOReader optional `metadata` & generic unknown-field pass-through
 
 *(Note: v0.1.4 shipped a full codebase hardening pass — persisted forward-only
 progress baseline guard for the same-device Kobalt regression incident,
 codebase-wide defaults audit, typed domain models, concurrency/wire/Onyx/lint
 fixes, and JaCoCo/Robolectric coverage expansion; see [REVIEW.md](REVIEW.md).)*
 
-- **Explicit verification of Kobalt / KOReader optional document metadata
-  pass-through.** Verified from primary sources for v0.1.5 pickup:
-  - *Kobalt* (`nicoverbruggen/kobalt @ 288a2bdb`: `src/sync/kosync_progress.h:25-28`,
-    `src/sync/kosync_progress.cpp:126-154`, `src/sync/kosync.cpp:618-619`,
-    and Android worker `KosyncWork.java:164-170`): when opt-in
-    `send_metadata` is enabled, `PUT /syncs/progress` includes an optional
-    nested `"metadata"` object containing any non-empty subset of
-    `{"filename": "<basename>", "title": "<title-or-basename>", "authors": "<authors>"}`.
-  - *KOReader* (`koreader/koreader @ fa594c68`: `plugins/kosync.koplugin/main.lua:700-709`,
-    `api.json:36-46`): sends the exact same optional `"metadata"` object
-    (`filename`, `title`, `authors`) on `PUT /syncs/progress`.
-  - *Grimmory* (`grimmory-tools/grimmory @ 9b7772ce`: `KoreaderProgress.java`
-    has no `metadata` field; `backend/src/main/resources/application.yaml:77-79`
-    uses Spring Boot's default Jackson 3 deserialization with
-    `FAIL_ON_UNKNOWN_PROPERTIES` disabled, so Grimmory silently ignores
-    unknown fields like `metadata`, while other custom KOSync servers may
-    store them).
-  - *Current proxy posture:* both live forwarding
-    (`KosyncProxyEngine.handlePutProgress` sending `request.body` verbatim)
-    and the offline queue (`SqlitePendingUpdateStore` storing raw
-    `request_body` text without re-serialization) already preserve unknown
-    fields; v0.1.5 will add explicit direct + offline-queued byte-for-byte
-    pass-through tests and contract coverage for `metadata` and arbitrary
-    unknown fields.
-  - **Mandatory live verification requirement for v0.1.5:** do NOT rely
-    only on local stubs. Run `LiveGrimmoryHarness` (extended with metadata
-    payloads on both direct and offline-queued paths) against the real
-    Grimmory server using the saved KOReader-sync credentials in
-    `$KOSYNC_CREDS_FILE` (`[KOSYNC_CREDS]`, `/api/koreader/**`
-    only — never print or commit them), AND read back server-side
-    persisted state via Grimmory's native REST API (`/api/v1/**`) using
-    the server's Grimmory account credentials (`[GRIMMORY_ACCOUNT_CREDS]`,
-    never mixed with `[KOSYNC_CREDS]` and never printed).
+### 1. Contract findings (extracted & cross-checked in `tools/generate_contract.py`)
+
+All four pinned counterparty sources were audited and mechanically pinned in
+`tools/generate_contract.py` (emitting `KosyncMetadataContract` and disposition
+flags on `GrimmoryContract` in `app/src/test/.../contract/GrimmoryContract.kt`,
+while keeping `app/src/main/.../GeneratedKosyncContract.kt` strictly generic and
+metadata-agnostic):
+
+- **Kobalt (`nicoverbruggen/kobalt @ 288a2bdb`):**
+  - Qt/C++ client (`src/sync/kosync_progress.h:316-319`,
+    `src/sync/kosync_progress.cpp:126-154`, `src/sync/kosync.cpp:235,611-619`)
+    and Android worker (`src/hosts/android/app/src/org/kobalt/android/KosyncWork.java:164-170`):
+    gated behind opt-in `send_metadata` (default `false`). When enabled on
+    `PUT /syncs/progress`, attaches an optional nested JSON object `"metadata"`
+    containing any non-empty subset of `{"filename", "title", "authors"}`
+    (omitting empty fields and omitting the `"metadata"` key altogether when
+    empty). `parseProgress` on GET ignores unknown fields.
+- **KOReader (`koreader/koreader @ fa594c68`):**
+  - `plugins/kosync.koplugin/api.json:36-46`, `main.lua:66,453-457,700-709`,
+    `KOSyncClient.lua:127-134`: exact same opt-in `send_metadata` gate and
+    nested `"metadata"` object (`filename`, `title`, `authors`) on
+    `PUT /syncs/progress`. Cross-checked equal against both Kobalt C++ and
+    Kobalt Android in `tools/generate_contract.py`.
+- **Reference `koreader-sync-server` (`koreader/koreader-sync-server @ 46ef6b84`):**
+  - `app/controllers/1/syncs_controller.lua:195-292`: `update_progress` reads
+    only `document`, `percentage`, `progress`, `device`, and `device_id`,
+    **accepting and ignoring** unknown top-level JSON fields such as `metadata`
+    (`REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS = true`,
+    `REF_SERVER_STORES_METADATA = false`). `get_progress` reads only those 5
+    Redis hash fields + `document` (`REF_SERVER_GET_EMITS_METADATA = false`).
+- **Grimmory (`grimmory-tools/grimmory @ 9b7772ce`):**
+  - `KoreaderProgress.java` declares strictly `timestamp`, `document`,
+    `percentage`, `progress`, `device`, and `device_id` (no `metadata` field
+    and no `@JsonIgnoreProperties(ignoreUnknown = false)`).
+  - `backend/build.gradle.kts:10,176-177` runs Spring Boot `4.2.0` + Jackson 3
+    (`tools.jackson.core:jackson-databind`), where
+    `DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES` defaults to `false`,
+    and `application.yaml:77-79` does not enable
+    `fail-on-unknown-properties: true`.
+  - **Grimmory disposition:** **accepts and silently ignores** `metadata` and
+    other unknown fields on `PUT /api/koreader/syncs/progress` (returns HTTP
+    `200 {"status":"progress updated"}` and persists reading progress normally);
+    **does not store** KOSync `metadata` and **never emits** it on
+    `GET /api/koreader/syncs/progress/{bookHash}`
+    (`ACCEPTS_UNKNOWN_PUT_FIELDS = true`, `STORES_METADATA = false`,
+    `GET_EMITS_METADATA = false`).
+
+### 2. Full Bridge body-path audit & fix
+
+Every path a progress payload traverses in the Bridge was audited:
+
+| Path | Body Handling | Result |
+|---|---|---|
+| Live `PUT /syncs/progress` (`KosyncProxyEngine` → `OkHttpUpstreamForwarder`) | Parses `bodyText` read-only; forwards exact raw `request.body: ByteArray` via `ByteArray.toRequestBody(mediaType)`. | **Byte-for-byte verbatim** (no fix needed) |
+| Offline queue enqueue & replay (`SqlitePendingUpdateStore` → `UpstreamQueueFlusher`) | Stores verbatim UTF-8 `request_body` in SQLite `TEXT` and replays `item.requestBody.toByteArray(Charsets.UTF_8)`. | **Byte-for-byte verbatim** (no fix needed; pinned in Robolectric real-SQLite test) |
+| Live `GET /syncs/progress/{bookHash}` relay (`KosyncProxyEngine`) | Parses `outcome.body` read-only for baseline/Onyx; returns `LocalHttpResponse.fromUpstream(outcome)` with raw `outcome.body: ByteArray`. | **Byte-for-byte verbatim** (custom servers returning `metadata` or unknown fields pass through unchanged) |
+| Baseline-guard drop path (`KosyncProxyEngine` + `UpstreamQueueFlusher`) | `parseProgressPayload` ignores unknown keys cleanly; `< baseline` drops without forwarding/queueing; `>= baseline` (incl. equal percentage when user turns on `send_metadata`) forwards verbatim. | **Verified clean** (pinned in unit & live tests) |
+| **Queued GET fallback (`KosyncProtocol.enrichQueuedPayloadForGet`)** | **Previously re-serialized via `JSONObject(rawPutBody).toString()` unconditionally** — even when `timestamp` already existed, and re-serializing all existing fields when adding `timestamp` (reordering keys, escaping `/` → `\/` on Android `org.json`, normalizing float formatting like `0.50` → `0.5`). | **Fixed structurally:** returns `rawPutBody` **verbatim** if non-null `timestamp` is present; when `timestamp` is absent on a standard JSON object, validates JSON structure and splices `,"timestamp":<epoch>` directly before the closing `}` so all existing bytes (`metadata`, arbitrary unknown fields, key order, numeric formatting, unescaped `/`, non-ASCII UTF-8) survive **byte-for-byte**; falls back to `JSONObject.put` only when an explicit `"timestamp": null` must be replaced in-place. |
+
+### 3. Live verification against real Grimmory (non-destructive, both credential sets)
+
+Executed `./gradlew :app:runLiveGrimmoryHarness` against the live Grimmory
+instance on an indexed library book, keeping
+`[KOSYNC_CREDS]` (`/api/koreader/**` only) and `[GRIMMORY_ACCOUNT_CREDS]`
+(`/api/v1/**` native REST read-back only) strictly separated and tapping the
+outbound `OkHttpClient` with a wire interceptor:
+
+1. **Baseline guard with metadata:** after pulling the existing baseline, a `0%` PUT carrying
+   full `metadata` was dropped locally (`X-Boox-KOSync-Dropped: regression`,
+   0 upstream PUTs sent).
+2. **Direct live metadata PUT (`[KOSYNC_CREDS]`):** pushed full
+   `metadata: {filename, title, authors}` + arbitrary unknown object
+   `x_bridge_opaque_probe` through `LoopbackProxyServer` → `KosyncProxyEngine` →
+   `OkHttpUpstreamForwarder`. Outbound wire bytes matched the local PUT
+   **byte-for-byte**; Grimmory returned `HTTP 200 {"status":"progress updated"}`.
+   - `[KOSYNC_CREDS]` GET read-back confirmed `device='BooxBridge-v015-DirectMeta'`
+     persisted, with `hasMetadata=false`, `hasOpaqueProbe=false`.
+   - `[GRIMMORY_ACCOUNT_CREDS]` native `GET /api/v1/books/<id>` confirmed
+     `lastReadTime` advanced (timestamp advanced),
+     `nativeTitleUnchanged=true`, and `probeStoredInNativeBook=false`.
+3. **Offline-queued metadata PUT → queued GET fallback → `UpstreamQueueFlusher`
+   replay (`[KOSYNC_CREDS]`):** simulated offline queue enqueue of a subset
+   `metadata: {filename, title}` + `x_queued_opaque` PUT, proved queued GET
+   fallback preserved the raw payload bytes verbatim before the spliced
+   `"timestamp"`, then flushed via `UpstreamQueueFlusher` to real Grimmory.
+   Outbound replayed wire bytes matched **byte-for-byte** (`HTTP 200`);
+   `[KOSYNC_CREDS]` GET confirmed `device='BooxBridge-v015-QueuedMeta'`
+   (`hasMetadata=false`, `hasOpaqueProbe=false`), and `[GRIMMORY_ACCOUNT_CREDS]`
+   native read-back confirmed `lastReadTime` advanced again
+   (timestamp advanced again) with `probeStored=false`.
+4. **Proven verbatim restore:** restored the original `device`,
+   `device_id`, `percentage`, and `progress`, then verified exact match
+   via both `[KOSYNC_CREDS]` GET and `[GRIMMORY_ACCOUNT_CREDS]` native read-back
+   (`title='Sample Book'`, zero probe artifacts).
+
+**Factual server disposition summary:** Real Grimmory accepts metadata-bearing
+and unknown-field KOSync PUTs cleanly (`HTTP 200`), persists the reading
+progress normally, and **ignores** `metadata` (neither mutating native book
+metadata nor returning `metadata` on KOSync GET). The Bridge's obligation is
+faithful opaque delivery — it is never the component that loses `metadata` or
+any other unknown field, so custom servers that DO consume `metadata` receive it
+intact on both live and offline-queued paths.
+
+### 4. Round 5 Adversarial Diff Review (pre-v0.1.5) — Verdict: PASS
+
+- **(a) Bug-class impossibility (silent field stripping):** Production code
+  contains **zero** `metadata` special-casing — live PUT, live GET, offline
+  SQLite queue storage/replay, and queued GET fallback enrichment now ALL carry
+  unknown fields opaquely without re-serializing known-field subsets. Stripping
+  `metadata` OR any future reader-extension field is structurally prevented
+  across every path.
+- **(b) Deterministic generation vs. hand-written tests:** Kobalt C++, Kobalt
+  Android `KosyncWork`, KOReader `api.json`/`main.lua`/`KOSyncClient.lua`,
+  reference `koreader-sync-server`, and Grimmory DTO/Jackson dispositions are
+  all mechanically extracted and cross-checked in `tools/generate_contract.py`
+  (CI-enforced via `--check`).
+- **(c) Residual risk & standing invariants:** Pin staleness remains the
+  structural floor (if a counterparty changes its metadata handling after the
+  pinned commits, regenerating updates the contract loudly). Upstream servers
+  vary in whether they store, ignore, or reject unknown fields — the Bridge
+  delivers opaquely and surfaces any non-2xx upstream status explicitly. All
+  v0.1.4 standing invariants (forward-only baseline guard, generic URL handling,
+  accept-any local auth on `127.0.0.1`, compile-time credential isolation,
+  Kobalt truncation, closed 5-endpoint surface) remain untouched and verified.

@@ -256,4 +256,37 @@ class AndroidPersistenceAndReceiverTest {
         assertNotNull(started2)
         assertEquals(KosyncProxyService.ACTION_START, started2.action)
     }
+
+    @Test
+    fun sqlitePendingStorePreservesMetadataAndUnknownFieldsByteForByteAcrossReopen() {
+        val dbName = "metadata_passthrough_sqlite_test.db"
+        val ctx = appContext()
+        ctx.deleteDatabase(dbName)
+        val docHash = hash("abcdef0123456789abcdef0123456789")
+        val rawBody = """{"document":"abcdef0123456789abcdef0123456789","progress":"/body/DocFragment[7]/body/p[3]/text().0","percentage":0.725,"device":"Boox Go 7","device_id":"kobalt-boox","metadata":{"filename":"Books/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"unknown_nested":{"arr":[1,2.50,null],"flag":false,"slash":"a/b/c"}}"""
+
+        SqlitePendingUpdateStore(ctx, dbName).use { store ->
+            assertEquals(
+                1,
+                store.enqueueOrReplace(
+                    document = docHash,
+                    requestBody = rawBody,
+                    acceptHeader = "application/vnd.koreader.v1+json",
+                    contentType = "application/json; charset=utf-8",
+                    percentage = pct(0.725),
+                    createdAt = EpochMillis(1_790_000_000_000L),
+                    initialError = "offline"
+                )
+            )
+        }
+
+        // Reopen DB (simulating process/device restart) -> exact raw UTF-8 bytes survive verbatim
+        SqlitePendingUpdateStore(ctx, dbName).use { reopened ->
+            val pending = reopened.listPending()
+            assertEquals(1, pending.size)
+            assertEquals(rawBody, pending[0].requestBody)
+            assertEquals(rawBody, reopened.findLatestForDocument(docHash)!!.requestBody)
+        }
+        ctx.deleteDatabase(dbName)
+    }
 }

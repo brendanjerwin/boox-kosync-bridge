@@ -1,9 +1,11 @@
 package com.booxkosync.bridge.live
 
 import com.booxkosync.bridge.contract.GrimmoryContract
+import com.booxkosync.bridge.contract.KosyncMetadataContract
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.hash.PartialMd5Hasher
@@ -15,18 +17,23 @@ import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
 import com.booxkosync.bridge.proxy.KosyncProxyEngine
 import com.booxkosync.bridge.proxy.LoopbackProxyServer
+import com.booxkosync.bridge.queue.FlushOutcome
 import com.booxkosync.bridge.queue.InMemoryProgressBaselineStore
 import com.booxkosync.bridge.queue.InMemorySyncStatusRecorder
 import com.booxkosync.bridge.queue.InMemoryUpdateQueueStore
 import com.booxkosync.bridge.queue.RetryScheduler
+import com.booxkosync.bridge.queue.UpstreamQueueFlusher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Opt-in live verification harness (NOT a JUnit @Test — never runs in CI).
@@ -175,10 +182,12 @@ object LiveGrimmoryHarness {
             }
         }
 
-        // 3. [KOSYNC_CREDS] Real LoopbackProxyServer + KosyncProxyEngine + forward-only regression guard live test
+        // 3. [KOSYNC_CREDS] Real LoopbackProxyServer + KosyncProxyEngine + forward-only guard
+        //    + live metadata pass-through (direct PUT + offline queue replay) with wire-capture
+        val activeUpstreamUrl = AtomicReference<BaseUrl?>(canonicalBaseUrl)
         val configProvider = object : BridgeConfigProvider {
             override fun getConfig() = BridgeConfig(
-                upstreamUrl = canonicalBaseUrl,
+                upstreamUrl = activeUpstreamUrl.get(),
                 username = kosyncUser,
                 authKey = kosyncAuthKey,
                 listenPort = ListenPort.ephemeral(),
@@ -186,6 +195,18 @@ object LiveGrimmoryHarness {
                 booxWhitelistConfirmed = true
             )
         }
+        val capturedUpstreamPuts = CopyOnWriteArrayList<String>()
+        val wireInspectClient = OkHttpUpstreamForwarder.defaultClient().newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.method == "PUT" && req.body != null) {
+                    val buf = Buffer()
+                    req.body!!.writeTo(buf)
+                    capturedUpstreamPuts.add(buf.readUtf8())
+                }
+                chain.proceed(req)
+            }
+            .build()
         val onyxCalls = CopyOnWriteArrayList<KosyncProtocol.ProgressPayload>()
         val onyxSink = object : OnyxLibrarySink {
             override fun applyProgress(payload: KosyncProtocol.ProgressPayload, protectNewerLocal: Boolean): OnyxWriteResult {
@@ -197,122 +218,253 @@ object LiveGrimmoryHarness {
             override fun scheduleRetry() {}
             override fun scheduleImmediateFlush() {}
         }
+        val queueStore = InMemoryUpdateQueueStore()
         val statusRecorder = InMemorySyncStatusRecorder()
         val baselineStore = InMemoryProgressBaselineStore()
-        OkHttpUpstreamForwarder(configProvider).use { forwarder ->
-            val engine = KosyncProxyEngine(
-                configProvider = configProvider,
-                statusRecorder = statusRecorder,
-                onyxSink = onyxSink,
-                queueStore = InMemoryUpdateQueueStore(),
-                forwarder = forwarder,
-                retryScheduler = scheduler,
-                baselineStore = baselineStore
-            )
-            val proxy = LoopbackProxyServer(requestedPort = ListenPort.ephemeral(), requestHandler = { engine.handle(it) })
-            proxy.start()
-            try {
-                val port = checkNotNull(proxy.actualPort)
-                val localClient = OkHttpClient()
-                fun proxyReq(path: String): Request.Builder = Request.Builder()
-                    .url("http://127.0.0.1:$port$path")
-                    .header("Accept", GeneratedKosyncContract.ACCEPT_V1)
-                    .header(GeneratedKosyncContract.HEADER_USER, "local-junk-reader")
-                    .header(GeneratedKosyncContract.HEADER_KEY, "5d41402abc4b2a76b9719d911017c592")
+        val flushLock = ReentrantLock()
+        try {
+            OkHttpUpstreamForwarder(configProvider, client = wireInspectClient).use { forwarder ->
+                val engine = KosyncProxyEngine(
+                    configProvider = configProvider,
+                    statusRecorder = statusRecorder,
+                    onyxSink = onyxSink,
+                    queueStore = queueStore,
+                    forwarder = forwarder,
+                    retryScheduler = scheduler,
+                    baselineStore = baselineStore,
+                    flushLock = flushLock
+                )
+                val proxy = LoopbackProxyServer(requestedPort = ListenPort.ephemeral(), requestHandler = { engine.handle(it) })
+                proxy.start()
+                try {
+                    val port = checkNotNull(proxy.actualPort)
+                    val localClient = OkHttpClient()
+                    fun proxyReq(path: String): Request.Builder = Request.Builder()
+                        .url("http://127.0.0.1:$port$path")
+                        .header("Accept", GeneratedKosyncContract.ACCEPT_V1)
+                        .header(GeneratedKosyncContract.HEADER_USER, "local-junk-reader")
+                        .header(GeneratedKosyncContract.HEADER_KEY, "5d41402abc4b2a76b9719d911017c592")
 
-                localClient.newCall(proxyReq("/users/auth").get().build()).execute().use { resp ->
-                    check(resp.code == 200 && resp.body!!.string().contains("\"authorized\":\"OK\""))
-                }
-
-                val zeroHash = "00000000000000000000000000000000"
-                localClient.newCall(proxyReq("/syncs/progress/$zeroHash").get().build()).execute().use { resp ->
-                    val body = resp.body!!.string()
-                    check(resp.code == 404 && body.contains("Book not found"))
-                }
-
-                if (pickedBookId != null && targetBookHash != null) {
-                    val orig = localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
-                        check(resp.code == 200)
-                        JSONObject(resp.body!!.string())
-                    }
-                    val origPct = orig.getDouble("percentage")
-                    val origProgress = orig.optString("progress").takeIf { !orig.isNull("progress") }
-                    val origDevice = orig.optString("device", "Grimmory")
-                    val origDeviceId = orig.optString("device_id", "Grimmory")
-
-                    // Verify live regression guard: pushing 0% after pulling origPct is DROPPED locally!
-                    if (origPct > 0.0) {
-                        val zeroRegression = JSONObject()
-                            .put("document", targetBookHash)
-                            .put("percentage", 0.0)
-                            .put("progress", "/body/DocFragment[1]/body/p[1]")
-                            .put("device", "ShouldBeDropped")
-                            .put("device_id", "drop-test")
-                            .toString()
-                        localClient.newCall(
-                            proxyReq("/syncs/progress")
-                                .put(zeroRegression.toRequestBody("application/json".toMediaType()))
-                                .build()
-                        ).execute().use { resp ->
-                            check(resp.code == 200 && resp.header("X-Boox-KOSync-Dropped") == "regression")
-                            println("[LOCAL_PROXY] 0% regression PUT cleanly dropped (header=regression, lastError='${statusRecorder.getStatus().lastError}')")
-                        }
+                    localClient.newCall(proxyReq("/users/auth").get().build()).execute().use { resp ->
+                        check(resp.code == 200 && resp.body!!.string().contains("\"authorized\":\"OK\""))
                     }
 
-                    val (beforeCode, beforeBody) = nativeGet("/api/v1/books/$pickedBookId")
-                    check(beforeCode == 200)
-                    val beforeLastRead = JSONObject(beforeBody).optString("lastReadTime", "")
+                    val zeroHash = "00000000000000000000000000000000"
+                    localClient.newCall(proxyReq("/syncs/progress/$zeroHash").get().build()).execute().use { resp ->
+                        val body = resp.body!!.string()
+                        check(resp.code == 404 && body.contains("Book not found"))
+                    }
 
-                    val markerDevice = "BooxBridge-v014-Verify"
-                    val markerDeviceId = "boox-bridge-verify-v014"
-                    val verifyPayload = JSONObject()
-                        .put("document", targetBookHash)
-                        .put("percentage", origPct)
-                        .put("device", markerDevice)
-                        .put("device_id", markerDeviceId)
-                        .apply { if (origProgress != null) put("progress", origProgress) }
-                        .toString()
-
-                    try {
-                        localClient.newCall(
-                            proxyReq("/syncs/progress")
-                                .put(verifyPayload.toRequestBody("application/json".toMediaType()))
-                                .build()
-                        ).execute().use { resp ->
-                            check(resp.code == 200 && resp.body!!.string().contains("progress updated"))
-                        }
-
-                        localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
+                    if (pickedBookId != null && targetBookHash != null) {
+                        val orig = localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
                             check(resp.code == 200)
-                            val afterKo = JSONObject(resp.body!!.string())
-                            check(afterKo.optString("device") == markerDevice)
+                            JSONObject(resp.body!!.string())
+                        }
+                        val origPct = orig.getDouble("percentage")
+                        val origProgress = orig.optString("progress").takeIf { !orig.isNull("progress") }
+                        val origDevice = orig.optString("device", "Grimmory")
+                        val origDeviceId = orig.optString("device_id", "Grimmory")
+
+                        // Verify live regression guard: pushing 0% WITH metadata after pulling origPct is DROPPED locally!
+                        if (origPct > 0.0) {
+                            val zeroRegression = JSONObject()
+                                .put("document", targetBookHash)
+                                .put("percentage", 0.0)
+                                .put("progress", "/body/DocFragment[1]/body/p[1]")
+                                .put("device", "ShouldBeDropped")
+                                .put("device_id", "drop-test")
+                                .put(
+                                    KosyncMetadataContract.METADATA_FIELD,
+                                    JSONObject()
+                                        .put("filename", "RegressionDrop.epub")
+                                        .put("title", "Should Not Forward")
+                                        .put("authors", "Drop Test")
+                                )
+                                .toString()
+                            localClient.newCall(
+                                proxyReq("/syncs/progress")
+                                    .put(zeroRegression.toRequestBody("application/json".toMediaType()))
+                                    .build()
+                            ).execute().use { resp ->
+                                check(resp.code == 200 && resp.header("X-Boox-KOSync-Dropped") == "regression")
+                                println("[LOCAL_PROXY] 0% regression PUT (with metadata) cleanly dropped (header=regression, lastError='${statusRecorder.getStatus().lastError}')")
+                            }
+                            check(capturedUpstreamPuts.isEmpty()) { "Dropped regression must never reach upstream" }
                         }
 
-                        val (afterCode, afterBody) = nativeGet("/api/v1/books/$pickedBookId")
-                        check(afterCode == 200)
-                        val afterLastRead = JSONObject(afterBody).optString("lastReadTime", "")
-                        println("[GRIMMORY_ACCOUNT_CREDS] Native lastReadTime advanced '$beforeLastRead' -> '$afterLastRead'")
-                        check(afterLastRead.isNotEmpty() && afterLastRead != beforeLastRead)
-                    } finally {
-                        val restorePayload = JSONObject()
-                            .put("document", targetBookHash)
-                            .put("percentage", origPct)
-                            .put("device", origDevice)
-                            .put("device_id", origDeviceId)
-                            .apply { if (origProgress != null) put("progress", origProgress) }
-                            .toString()
-                        localClient.newCall(
-                            proxyReq("/syncs/progress")
-                                .put(restorePayload.toRequestBody("application/json".toMediaType()))
-                                .build()
-                        ).execute().use { resp -> check(resp.code == 200) }
-                        println("[KOSYNC_CREDS via PROXY] Restored exact original progress metadata.")
+                        val (beforeCode, beforeBody) = nativeGet("/api/v1/books/$pickedBookId")
+                        check(beforeCode == 200)
+                        val beforeBookJson = JSONObject(beforeBody)
+                        val beforeLastRead = beforeBookJson.optString("lastReadTime", "")
+                        val beforeNativeTitle = beforeBookJson.optJSONObject("metadata")?.optString("title", "") ?: ""
+
+                        val probeMarker = "BooxBridge-v015-MetaProbe"
+                        val directDevice = "BooxBridge-v015-DirectMeta"
+                        val directDeviceId = "boox-bridge-v015-direct"
+                        val directMetaPayload = buildString {
+                            append("{\"document\":\"").append(targetBookHash).append("\"")
+                            if (origProgress != null) {
+                                append(",\"progress\":").append(JSONObject.quote(origProgress))
+                            }
+                            append(",\"percentage\":").append(origPct)
+                            append(",\"device\":\"").append(directDevice).append("\"")
+                            append(",\"device_id\":\"").append(directDeviceId).append("\"")
+                            append(",\"metadata\":{\"filename\":\"$probeMarker.epub\",\"title\":\"$probeMarker-Title\",\"authors\":\"$probeMarker-Author\"}")
+                            append(",\"x_bridge_opaque_probe\":{\"version\":\"0.1.5\",\"tags\":[\"opaque\",\"a/b\"]}}")
+                        }
+
+                        try {
+                            // 3a. Direct live metadata-bearing PUT -> real Grimmory
+                            localClient.newCall(
+                                proxyReq("/syncs/progress")
+                                    .put(directMetaPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                                    .build()
+                            ).execute().use { resp ->
+                                val body = resp.body!!.string()
+                                check(resp.code == 200 && body.contains("progress updated")) {
+                                    "[KOSYNC_CREDS] Direct metadata PUT failed: HTTP ${resp.code} $body"
+                                }
+                            }
+                            check(capturedUpstreamPuts.last() == directMetaPayload) {
+                                "Wire bytes leaving OkHttpUpstreamForwarder differed from local direct PUT!"
+                            }
+                            println("[KOSYNC_CREDS via PROXY] Direct metadata+unknown-field PUT delivered byte-for-byte -> HTTP 200")
+
+                            // Read back via [KOSYNC_CREDS] GET /syncs/progress/{hash}
+                            localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
+                                check(resp.code == 200)
+                                val afterKoRaw = resp.body!!.string()
+                                val afterKo = JSONObject(afterKoRaw)
+                                check(afterKo.optString("device") == directDevice) {
+                                    "Expected device='$directDevice', got '${afterKo.optString("device")}'"
+                                }
+                                val koHasMeta = afterKo.has(KosyncMetadataContract.METADATA_FIELD)
+                                val koHasProbe = afterKo.has("x_bridge_opaque_probe")
+                                println("[KOSYNC_CREDS] GET read-back device='${afterKo.optString("device")}' hasMetadata=$koHasMeta hasOpaqueProbe=$koHasProbe")
+                                check(koHasMeta == GrimmoryContract.GET_EMITS_METADATA)
+                                check(!koHasProbe)
+                            }
+
+                            // Read back via [GRIMMORY_ACCOUNT_CREDS] native REST API GET /api/v1/books/{id}
+                            val (afterDirectCode, afterDirectBody) = nativeGet("/api/v1/books/$pickedBookId")
+                            check(afterDirectCode == 200)
+                            val afterDirectJson = JSONObject(afterDirectBody)
+                            val afterDirectLastRead = afterDirectJson.optString("lastReadTime", "")
+                            val afterDirectNativeTitle = afterDirectJson.optJSONObject("metadata")?.optString("title", "") ?: ""
+                            val nativeContainsProbe = afterDirectBody.contains(probeMarker)
+                            println("[GRIMMORY_ACCOUNT_CREDS] Native read-back after direct PUT: lastReadTime '$beforeLastRead' -> '$afterDirectLastRead', nativeTitleUnchanged=${afterDirectNativeTitle == beforeNativeTitle}, probeStoredInNativeBook=$nativeContainsProbe")
+                            check(afterDirectLastRead.isNotEmpty() && afterDirectLastRead != beforeLastRead)
+                            check(afterDirectNativeTitle == beforeNativeTitle)
+                            check(!nativeContainsProbe) { "Grimmory unexpectedly persisted probe metadata into native book record!" }
+
+                            // 3b. Offline-queued metadata-bearing PUT -> queued GET fallback -> UpstreamQueueFlusher replay -> real Grimmory
+                            Thread.sleep(1100L) // ensure ISO-second lastReadTime advances distinctly
+                            val queuedDevice = "BooxBridge-v015-QueuedMeta"
+                            val queuedDeviceId = "boox-bridge-v015-queued"
+                            val queuedMetaPayload = buildString {
+                                append("{\"document\":\"").append(targetBookHash).append("\"")
+                                if (origProgress != null) {
+                                    append(",\"progress\":").append(JSONObject.quote(origProgress))
+                                }
+                                append(",\"percentage\":").append(origPct)
+                                append(",\"device\":\"").append(queuedDevice).append("\"")
+                                append(",\"device_id\":\"").append(queuedDeviceId).append("\"")
+                                append(",\"metadata\":{\"filename\":\"$probeMarker-Queued.epub\",\"title\":\"$probeMarker-QueuedTitle\"}")
+                                append(",\"x_queued_opaque\":true}")
+                            }
+
+                            // Temporarily simulate offline (unconfigured upstream URL) so the proxy queues durably
+                            activeUpstreamUrl.set(null)
+                            localClient.newCall(
+                                proxyReq("/syncs/progress")
+                                    .put(queuedMetaPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                                    .build()
+                            ).execute().use { resp ->
+                                check(resp.code == 200 && resp.header("X-Boox-KOSync-Queued") == "true")
+                            }
+                            check(queueStore.count() == 1)
+
+                            // Verify queued GET fallback preserves metadata + unknown fields byte-for-byte
+                            localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
+                                check(resp.code == 200 && resp.header("X-Boox-KOSync-From-Queue") == "true")
+                                val fallbackBody = resp.body!!.string()
+                                check(fallbackBody.startsWith(queuedMetaPayload.removeSuffix("}") + ",\"timestamp\":")) {
+                                    "Queued GET fallback altered queued metadata bytes: $fallbackBody"
+                                }
+                                println("[LOCAL_PROXY] Queued GET fallback preserved metadata+unknown fields byte-for-byte")
+                            }
+
+                            // Restore upstream URL and flush via real UpstreamQueueFlusher -> real Grimmory
+                            activeUpstreamUrl.set(canonicalBaseUrl)
+                            val flushRes = UpstreamQueueFlusher(
+                                configProvider = configProvider,
+                                statusRecorder = statusRecorder,
+                                queueStore = queueStore,
+                                forwarder = forwarder,
+                                baselineStore = baselineStore,
+                                clock = { EpochMillis.now() },
+                                flushLock = flushLock
+                            ).flushAll(skipIfBusy = false)
+                            check(flushRes == FlushOutcome.AllFlushed(1)) { "Expected AllFlushed(1), got $flushRes" }
+                            check(capturedUpstreamPuts.last() == queuedMetaPayload) {
+                                "Wire bytes replayed by UpstreamQueueFlusher differed from original queued PUT!"
+                            }
+                            println("[KOSYNC_CREDS via FLUSHER] Offline-queued metadata PUT replayed byte-for-byte -> HTTP 200")
+
+                            // Read back queued replay via [KOSYNC_CREDS] + [GRIMMORY_ACCOUNT_CREDS]
+                            localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
+                                check(resp.code == 200)
+                                val afterQ = JSONObject(resp.body!!.string())
+                                check(afterQ.optString("device") == queuedDevice)
+                                check(!afterQ.has(KosyncMetadataContract.METADATA_FIELD))
+                                check(!afterQ.has("x_queued_opaque"))
+                            }
+                            val (afterQueuedCode, afterQueuedBody) = nativeGet("/api/v1/books/$pickedBookId")
+                            check(afterQueuedCode == 200)
+                            val afterQueuedLastRead = JSONObject(afterQueuedBody).optString("lastReadTime", "")
+                            println("[GRIMMORY_ACCOUNT_CREDS] Native read-back after queued replay: lastReadTime '$afterDirectLastRead' -> '$afterQueuedLastRead', probeStored=${afterQueuedBody.contains(probeMarker)}")
+                            check(afterQueuedLastRead.isNotEmpty() && afterQueuedLastRead != afterDirectLastRead)
+                            check(!afterQueuedBody.contains(probeMarker))
+                        } finally {
+                            activeUpstreamUrl.set(canonicalBaseUrl)
+                            val restorePayload = JSONObject()
+                                .put("document", targetBookHash)
+                                .put("percentage", origPct)
+                                .put("device", origDevice)
+                                .put("device_id", origDeviceId)
+                                .apply { if (origProgress != null) put("progress", origProgress) }
+                                .toString()
+                            localClient.newCall(
+                                proxyReq("/syncs/progress")
+                                    .put(restorePayload.toRequestBody("application/json".toMediaType()))
+                                    .build()
+                            ).execute().use { resp -> check(resp.code == 200) }
+
+                            // Prove verbatim restore via BOTH [KOSYNC_CREDS] and [GRIMMORY_ACCOUNT_CREDS]
+                            localClient.newCall(proxyReq("/syncs/progress/$targetBookHash").get().build()).execute().use { resp ->
+                                check(resp.code == 200)
+                                val restoredKo = JSONObject(resp.body!!.string())
+                                check(restoredKo.optString("device") == origDevice) { "Restore device mismatch" }
+                                check(restoredKo.optString("device_id") == origDeviceId) { "Restore device_id mismatch" }
+                                check(kotlin.math.abs(restoredKo.getDouble("percentage") - origPct) < 1e-5) { "Restore percentage mismatch" }
+                                val restoredProg = restoredKo.optString("progress").takeIf { !restoredKo.isNull("progress") }
+                                check(restoredProg == origProgress) { "Restore progress mismatch" }
+                                println("[KOSYNC_CREDS] Verified verbatim restore: device='$origDevice', device_id='$origDeviceId', pct=$origPct")
+                            }
+                            val (restoredNativeCode, restoredNativeBody) = nativeGet("/api/v1/books/$pickedBookId")
+                            check(restoredNativeCode == 200)
+                            val restoredNativeTitle = JSONObject(restoredNativeBody).optJSONObject("metadata")?.optString("title", "") ?: ""
+                            check(restoredNativeTitle == beforeNativeTitle && !restoredNativeBody.contains(probeMarker))
+                            println("[GRIMMORY_ACCOUNT_CREDS] Verified native book intact after restore (title='$restoredNativeTitle').")
+                        }
                     }
+                    println("[LIVE] ALL LIVE VERIFICATIONS PASSED! (onyxSink callbacks=${onyxCalls.size})")
+                } finally {
+                    proxy.stop()
                 }
-                println("[LIVE] ALL LIVE VERIFICATIONS PASSED! (onyxSink callbacks=${onyxCalls.size})")
-            } finally {
-                proxy.stop()
             }
+        } finally {
+            OkHttpUpstreamForwarder.shutdownClient(wireInspectClient)
         }
     }
 }

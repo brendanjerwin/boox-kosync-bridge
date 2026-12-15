@@ -16,10 +16,12 @@ import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
+import com.booxkosync.bridge.queue.FlushOutcome
 import com.booxkosync.bridge.queue.InMemoryProgressBaselineStore
 import com.booxkosync.bridge.queue.InMemorySyncStatusRecorder
 import com.booxkosync.bridge.queue.InMemoryUpdateQueueStore
 import com.booxkosync.bridge.queue.RetryScheduler
+import com.booxkosync.bridge.queue.UpstreamQueueFlusher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,6 +34,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -50,6 +53,8 @@ class KosyncProxyIntegrationTest {
     private lateinit var upstream: MockWebServer
     private lateinit var dispatcher: GrimmoryStubDispatcher
     private lateinit var proxyServer: LoopbackProxyServer
+    private lateinit var configProvider: BridgeConfigProvider
+    private lateinit var flushLock: ReentrantLock
     private lateinit var forwarder: OkHttpUpstreamForwarder
     private lateinit var queueStore: InMemoryUpdateQueueStore
     private lateinit var baselineStore: InMemoryProgressBaselineStore
@@ -92,7 +97,7 @@ class KosyncProxyIntegrationTest {
         retryCount = AtomicInteger(0)
         httpClient = OkHttpClient()
 
-        val configProvider = object : BridgeConfigProvider {
+        configProvider = object : BridgeConfigProvider {
             override fun getConfig() = BridgeConfig(
                 upstreamUrl = upstreamUrlOverride,
                 username = configUsernameOverride,
@@ -102,6 +107,7 @@ class KosyncProxyIntegrationTest {
                 booxWhitelistConfirmed = true
             )
         }
+        flushLock = ReentrantLock()
 
         val fakeOnyx = object : OnyxLibrarySink {
             override fun applyProgress(
@@ -143,7 +149,7 @@ class KosyncProxyIntegrationTest {
             retryScheduler = fakeScheduler,
             baselineStore = baselineStore,
             clock = { EpochMillis(1790007000_000L) },
-            flushLock = ReentrantLock()
+            flushLock = flushLock
         )
 
         proxyServer = LoopbackProxyServer(
@@ -782,5 +788,180 @@ class KosyncProxyIntegrationTest {
         } finally {
             refServer.shutdown()
         }
+    }
+
+    @Test
+    fun metadataAndArbitraryUnknownFieldsPassThroughByteForByteOnLivePutAndSubsets() {
+        val docHash = "0123456789abcdef0123456789abcdef"
+        val bodies = listOf(
+            // Full Kobalt/KOReader metadata (all 3 fields) + arbitrary unknown nested/array/scalar fields + '/' + UTF-8
+            """{"document":"$docHash","progress":"/body/DocFragment[3]/body/p[7]/text().0","percentage":0.30,"device":"Boox Go 7","device_id":"kobalt-dev","metadata":{"filename":"Folder/Café — 村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"x_custom":{"nested":[1,2.50,null],"flag":true},"extra_note":"opaque"}""",
+            // Subset: filename only
+            """{"document":"$docHash","progress":"/body/p[8]","percentage":0.35,"device":"Kobalt","device_id":"kobalt-dev","metadata":{"filename":"Dune.epub"}}""",
+            // Subset: title + authors only
+            """{"document":"$docHash","progress":"/body/p[9]","percentage":0.40,"device":"KOReader","device_id":"kr-dev","metadata":{"title":"Dune","authors":"Frank Herbert"}}""",
+            // Subset: filename + title only + non-metadata unknown field
+            """{"document":"$docHash","progress":"/body/p[10]","percentage":0.45,"device":"Kobalt","device_id":"kobalt-dev","metadata":{"filename":"Dune.epub","title":"Dune"},"vendor_v2":{"chapter":4}}"""
+        )
+
+        for (rawBody in bodies) {
+            httpClient.newCall(
+                proxyRequest("/syncs/progress")
+                    .put(rawBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+            }
+            val recorded = dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)
+            assertEquals(
+                "Live PUT must arrive upstream byte-for-byte identical",
+                rawBody,
+                recorded?.body?.clone()?.readUtf8()
+            )
+        }
+    }
+
+    @Test
+    fun metadataAndUnknownFieldsSurviveOfflineQueueReplayAndQueuedGetFallbackByteForByte() {
+        val docNoTs = "11223344556677889900aabbccddeeff"
+        val bodyNoTs = """{"document":"$docNoTs","progress":"/body/p[42]/text().0","percentage":0.62,"device":"Kobalt","device_id":"boox-1","metadata":{"filename":"Sample Book.epub","title":"Sample Book","authors":"Jane Author"},"custom_meta":{"reader_rev":7,"tags":["cyberpunk","a/b"],"exact":0.50}}"""
+
+        val docWithTs = "ffeeddccbbaa00998877665544332211"
+        val bodyWithTs = """{"z_order":"first","timestamp":1790001111,"document":"$docWithTs","progress":"/body/p[5]","percentage":0.25,"device":"KOReader","device_id":"kr-1","metadata":{"title":"Snow Crash"},"other_unknown":[true,null,"x/y"]}"""
+
+        // 1. Upstream unreachable -> both PUTs queue durably
+        val savedUpstream = upstreamUrlOverride
+        val dead = MockWebServer().apply { start() }
+        val deadUrl = BaseUrl.parseOrNull(dead.url("").toString())
+        dead.shutdown()
+        upstreamUrlOverride = deadUrl
+
+        for (raw in listOf(bodyNoTs, bodyWithTs)) {
+            httpClient.newCall(
+                proxyRequest("/syncs/progress")
+                    .put(raw.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("true", resp.header("X-Boox-KOSync-Queued"))
+            }
+        }
+        assertEquals(2, queueStore.count())
+
+        // 2. Queued GET fallback while offline preserves metadata & unknown fields byte-for-byte
+        httpClient.newCall(proxyRequest("/syncs/progress/$docNoTs").get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("true", resp.header("X-Boox-KOSync-From-Queue"))
+            val getBody = resp.body!!.string()
+            assertEquals(
+                "Queued GET fallback without timestamp must preserve all original bytes verbatim before spliced timestamp",
+                bodyNoTs.removeSuffix("}") + ""","timestamp":1790007000}""",
+                getBody
+            )
+        }
+        httpClient.newCall(proxyRequest("/syncs/progress/$docWithTs").get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("true", resp.header("X-Boox-KOSync-From-Queue"))
+            assertEquals(
+                "Queued GET fallback with pre-existing timestamp must be returned 100% byte-for-byte verbatim",
+                bodyWithTs,
+                resp.body!!.string()
+            )
+        }
+
+        // 3. Upstream comes back -> UpstreamQueueFlusher replays BOTH payloads byte-for-byte identical
+        upstreamUrlOverride = savedUpstream
+        val flushOutcome = UpstreamQueueFlusher(
+            configProvider = configProvider,
+            statusRecorder = statusRecorder,
+            queueStore = queueStore,
+            forwarder = forwarder,
+            baselineStore = baselineStore,
+            clock = { EpochMillis(1_790_000_005_000L) },
+            flushLock = flushLock
+        ).flushAll(skipIfBusy = false)
+        assertEquals(FlushOutcome.AllFlushed(2), flushOutcome)
+        assertEquals(0, queueStore.count())
+
+        val replayedBodies = dispatcher.recordedRequests
+            .filter { it.method == "PUT" }
+            .map { it.body.clone().readUtf8() }
+        assertEquals(listOf(bodyNoTs, bodyWithTs), replayedBodies)
+    }
+
+    @Test
+    fun liveGetResponseWithMetadataAndUnknownFieldsFromCustomUpstreamPassesThroughByteForByte() {
+        val customServer = MockWebServer()
+        val docHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val customGetBody = """{"z_custom":"kept","document":"$docHash","progress":"/body/p[99]","percentage":0.75,"device":"OtherReader","device_id":"dev-2","timestamp":1790009000,"metadata":{"filename":"Dune.epub","title":"Dune","authors":"Frank Herbert"},"server_extra":{"rating":5,"path":"lib/dune"}}"""
+        customServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(customGetBody)
+        )
+        customServer.start()
+        try {
+            upstreamUrlOverride = BaseUrl.parseOrNull(customServer.url("").toString())
+            httpClient.newCall(proxyRequest("/syncs/progress/$docHash").get().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(customGetBody, resp.body!!.string())
+            }
+            assertEquals(pct(0.75), baselineStore.getBaseline(hash(docHash)))
+        } finally {
+            customServer.shutdown()
+        }
+    }
+
+    @Test
+    fun baselineGuardDropsRegressedMetadataPutAndForwardsEqualOrHigherMetadataPutVerbatim() {
+        val docHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        dispatcher.seedProgress(
+            docHash,
+            """{"document":"$docHash","progress":"/body/p[89]","percentage":0.89,"device":"Kobalt","device_id":"same-dev","timestamp":1790000100}"""
+        )
+
+        // 1. Pull 89% -> establishes persisted baseline
+        httpClient.newCall(proxyRequest("/syncs/progress/$docHash").get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        assertEquals(pct(0.89), baselineStore.getBaseline(hash(docHash)))
+
+        // 2. Push 0% WITH metadata + unknown fields -> dropped cleanly, upstream untouched, queue empty
+        val regressedWithMeta = """{"document":"$docHash","progress":"/body/p[1]","percentage":0.0,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":1}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress")
+                .put(regressedWithMeta.toRequestBody("application/json".toMediaType()))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("regression", resp.header("X-Boox-KOSync-Dropped"))
+        }
+        assertEquals(0, dispatcher.recordedRequests.count { it.method == "PUT" })
+        assertEquals(0, queueStore.count())
+
+        // 3. Push equal 89% WITH metadata (e.g. user just enabled send_metadata) -> forwarded byte-for-byte!
+        val equalWithMeta = """{"document":"$docHash","progress":"/body/p[89]","percentage":0.89,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":2}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress")
+                .put(equalWithMeta.toRequestBody("application/json".toMediaType()))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertNull(resp.header("X-Boox-KOSync-Dropped"))
+        }
+        assertEquals(equalWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
+
+        // 4. Push higher 91% WITH metadata -> forwarded byte-for-byte & advances baseline
+        val higherWithMeta = """{"document":"$docHash","progress":"/body/p[91]","percentage":0.91,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":3}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress")
+                .put(higherWithMeta.toRequestBody("application/json".toMediaType()))
+                .build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        assertEquals(higherWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
+        assertEquals(pct(0.91), baselineStore.getBaseline(hash(docHash)))
     }
 }

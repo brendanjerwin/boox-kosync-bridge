@@ -282,13 +282,48 @@ object KosyncProtocol {
     /**
      * Synthesizes a KOSync GET /syncs/progress/:document response from a queued
      * PUT payload so a reader can recover its own latest offline progress.
+     *
+     * Byte-for-byte unknown-field preservation:
+     * - If `timestamp` is already present and non-null, returns [rawPutBody]
+     *   completely verbatim without re-serialization.
+     * - If `timestamp` is absent on a standard JSON object, splices
+     *   `"timestamp":<epoch>` directly before the closing `}` after validating
+     *   JSON structure, preserving every existing field (including `metadata`,
+     *   arbitrary unknown fields, key order, numeric formatting, and unescaped
+     *   `/` characters) byte-for-byte without `JSONObject.toString()` mangling.
+     * - Falls back to `JSONObject.put` only when an explicit `"timestamp": null`
+     *   must be replaced in-place (avoiding duplicate keys while still retaining
+     *   all unknown keys).
      */
     fun enrichQueuedPayloadForGet(rawPutBody: String, createdAt: EpochMillis): String {
         return try {
+            val tsKey = GeneratedKosyncContract.FIELD_TIMESTAMP
             val obj = JSONObject(rawPutBody)
-            if (!obj.has(GeneratedKosyncContract.FIELD_TIMESTAMP) || obj.isNull(GeneratedKosyncContract.FIELD_TIMESTAMP)) {
-                obj.put(GeneratedKosyncContract.FIELD_TIMESTAMP, createdAt.toSeconds().value)
+            if (obj.has(tsKey) && !obj.isNull(tsKey)) {
+                return rawPutBody
             }
+            val tsValue = createdAt.toSeconds().value
+            if (!obj.has(tsKey)) {
+                val closeIdx = rawPutBody.lastIndexOf('}')
+                if (closeIdx >= 0 && rawPutBody.substring(closeIdx + 1).isBlank()) {
+                    val prevNonWsIdx = (closeIdx - 1 downTo 0).firstOrNull { !rawPutBody[it].isWhitespace() }
+                    val validSplice = if (obj.length() == 0) {
+                        prevNonWsIdx != null && rawPutBody[prevNonWsIdx] == '{'
+                    } else {
+                        prevNonWsIdx != null && rawPutBody[prevNonWsIdx] != ','
+                    }
+                    if (validSplice) {
+                        val prefix = if (obj.length() > 0) "," else ""
+                        return buildString(rawPutBody.length + tsKey.length + 24) {
+                            append(rawPutBody, 0, closeIdx)
+                            append(prefix)
+                            append('"').append(tsKey).append("\":").append(tsValue)
+                            append(rawPutBody, closeIdx, rawPutBody.length)
+                        }
+                    }
+                }
+            }
+            obj.put(tsKey, tsValue)
             obj.toString()
         } catch (_: Exception) {
             rawPutBody

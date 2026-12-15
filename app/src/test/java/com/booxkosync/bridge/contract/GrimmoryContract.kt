@@ -39,8 +39,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 //   - Unknown books (GrimmoryStubDispatcher.unknownDocuments) return 404;
 //     known books with no stored progress return 404 with Grimmory's
 //     extracted "No progress found" shape.
-//   - GET progress responses are assembled from stored PUT fields using
-//     exactly the extracted DTO field names.
+//   - PUT progress accepts unknown JSON fields (including optional "metadata")
+//     without rejecting, mirroring Grimmory's Jackson 3 deserialization config;
+//     GET progress responses are assembled from stored PUT fields using
+//     strictly the extracted DTO field names (never emitting metadata).
 // ============================================================================
 
 object GrimmoryContract {
@@ -65,6 +67,16 @@ object GrimmoryContract {
     /** KoreaderProgress DTO field names, in declaration order. */
     val PROGRESS_FIELDS: List<String> = listOf("timestamp", "document", "percentage", "progress", "device", "device_id")
 
+    /**
+     * Verified metadata / unknown-field disposition on Grimmory:
+     * Jackson 3 defaults FAIL_ON_UNKNOWN_PROPERTIES to false (and application.yaml
+     * does not override it), so PUT accepts and ignores unknown fields such as
+     * "metadata"; KoreaderProgress has no metadata field, so GET never emits it.
+     */
+    const val ACCEPTS_UNKNOWN_PUT_FIELDS = true
+    const val STORES_METADATA = false
+    const val GET_EMITS_METADATA = false
+
     /** Test-only fixture account, as the stub "stores" it server-side. */
     const val FIXTURE_USERNAME = "contract-user"
     const val FIXTURE_PASSWORD = "grimmory-contract-fixture"
@@ -86,6 +98,34 @@ object GrimmoryContract {
         "grimmory-contract-fixture" to "c7134b46ff87c6ce72e29bbddee6e8c2",
         "café-pässwörd-日本語" to "652e2a72a965423a028a8fa83a203eda"
     )
+}
+
+/**
+ * Counterparty metadata wire-shape and server-disposition contract extracted
+ * across Kobalt (C++ encodeProgress + Android KosyncWork), KOReader
+ * (api.json + main.lua + KOSyncClient.lua), and reference koreader-sync-server
+ * (syncs_controller.lua).
+ *
+ * Test-fixture only: production code handles "metadata" and all other unknown
+ * JSON fields completely opaquely (byte-for-byte forwarding with zero
+ * metadata special-casing).
+ */
+object KosyncMetadataContract {
+    const val KOBALT_SOURCE_REPO = "nicoverbruggen/kobalt"
+    const val KOBALT_SOURCE_REF = "288a2bdb7bb4019a6ee005e9c461b4933c4aa8cc"
+    const val KOREADER_SOURCE_REPO = "koreader/koreader"
+    const val KOREADER_SOURCE_REF = "fa594c68ebcac8241264623a3eae1ecef42f7c17"
+    const val SYNC_SERVER_SOURCE_REPO = "koreader/koreader-sync-server"
+    const val SYNC_SERVER_SOURCE_REF = "46ef6b84a3930b3f0265efac74899f2256c158f1"
+
+    const val METADATA_FIELD = "metadata"
+    const val SEND_METADATA_SETTING = "send_metadata"
+    val METADATA_SUBFIELDS: List<String> = listOf("filename", "title", "authors")
+    const val METADATA_OMITTED_WHEN_EMPTY = true
+
+    const val REF_SERVER_ACCEPTS_UNKNOWN_PUT_FIELDS = true
+    const val REF_SERVER_STORES_METADATA = false
+    const val REF_SERVER_GET_EMITS_METADATA = false
 }
 
 /**
