@@ -73,6 +73,26 @@ jobs:
           find . -path ./dist -prune -o -name "*-release*.apk" -print -exec cp {} dist/ \;
           ls -la dist
 
+      - name: Verify APK signature (when signed)
+        env:
+          EXPECTED: ${{ vars.EXPECTED_CERT_SHA256 }}
+        run: |
+          if [ -n "${KEYSTORE_FILE:-}" ] && [ -n "$EXPECTED" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" > /dev/null
+            APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+            for apk in dist/*.apk; do
+              FP=$("$APKSIGNER" verify --print-certs "$apk" | grep "certificate SHA-256 digest" | awk '{print $NF}')
+              echo "$apk signer SHA-256: $FP"
+              if [ "$FP" != "$EXPECTED" ]; then
+                echo "ERROR: signer fingerprint does not match EXPECTED_CERT_SHA256"
+                exit 1
+              fi
+            done
+            echo "Signature verified against EXPECTED_CERT_SHA256."
+          else
+            echo "Unsigned build or no EXPECTED_CERT_SHA256 variable set; skipping signature verification."
+          fi
+
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
