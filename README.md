@@ -1,34 +1,106 @@
 # Boox KOSync Bridge
 
-A standalone Android companion app for Onyx Boox devices that keeps the
-stock Boox library's reading progress honest.
+A local **KOSync proxy** for Onyx Boox devices. Reader apps (Kobalt,
+KOReader, Readest) are pointed at the Bridge instead of directly at a
+KOSync server. On every sync the Bridge:
+
+1. **Writes the read percentage/status into the stock Boox library
+   database**, so the Onyx Books library shows honest progress for
+   books read outside NeoReader.
+2. **Forwards the update to the real upstream KOSync server**
+   (store-and-forward: if upstream is unreachable, the update is
+   queued and retried — progress is never dropped).
+
+The Bridge speaks the standard KOSync protocol only (the KOReader sync
+protocol — deliberately no vendor-native APIs), so it works against
+any KOSync-compatible server, for any user.
 
 ## Problem
 
-Reader apps on Boox (Kobalt, KOReader, Readest) sync reading progress to
-a KOSync server, but the stock Onyx Books library never learns it, so
-its library shows no per-book percentage or reading status for anything
-read outside NeoReader.
+Reader apps on Boox sync reading progress to a KOSync server, but the
+stock Onyx Books library never learns it, so its library shows no
+per-book percentage or reading status for anything read outside
+NeoReader.
 
-## Approach
+## Design
 
-The companion pulls progress from any standard KOSync server (the
-KOReader sync protocol only — deliberately no vendor-native APIs, so it
-works against any KOSync-compatible server, for any user), matches
-server progress to local book files by the KOSync document hash, and
-writes percentage/status into the Onyx library metadata store, the same
-store the Onyx Progress Sync KOReader plugin writes via its companion
-APK (reference clone in ./onyx-plugin, MIT, by Tukks — reference only,
-not part of this project's tree).
+### Proxy, not poller
 
-Progress is reader-agnostic: whichever app pushed the place to the
-KOSync server, the Boox library reflects it.
+Battery efficiency is the point of this design. The Bridge never polls
+the upstream server. It is a lightweight local listener that wakes only
+when a reader app syncs to it.
+
+### Listener model (hard requirements)
+
+- A **Foreground Service** holds a thread blocked on
+  `ServerSocket.accept()`, bound to **loopback (127.0.0.1) only**.
+  Blocking accept is the battery story: zero CPU, zero wakelocks, zero
+  radio while idle (loopback never touches Wi-Fi/cellular); the kernel
+  wakes the thread only when a reader actually connects.
+- **No polling loop anywhere**, including no idle keep-alive.
+- **Survival:** `START_STICKY` restart if killed. The app requests
+  exemption from battery optimization
+  (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), and the configuration
+  screen includes a setup step that walks the user through
+  whitelisting the app in Boox's own battery/freeze settings, since
+  Boox firmware aggressively freezes background apps.
+- **Upstream forwarding** rides on the wake caused by the reader's
+  sync. If upstream is unreachable, updates queue and retry via
+  **WorkManager/JobScheduler with backoff** (OS-batched network
+  windows) — never a held wakelock, never a hand-rolled retry timer.
+- The foreground-service persistent notification is accepted as the
+  cost of staying alive; keep it minimal and low-priority.
+
+### Protocol notes
+
+- KOSync auth is `x-auth-user` + `x-auth-key` headers, where the key
+  is the lowercase MD5 of the KOReader-sync password. The proxy
+  validates/forwards using these headers unchanged.
+- KOSync has **no "get all progress" endpoint** — progress is per
+  document hash. The proxy doesn't need one: it sees every update as
+  it flows through.
+- Document identity is KOReader's partial-MD5 document hash; the
+  proxy matches the synced hash to the local book file to write the
+  Boox library row (write path proven by the reference plugin in
+  `./onyx-plugin`, MIT, by Tukks — reference only, not part of this
+  project's tree; see VIABILITY.md for the full evidence trail, which
+  remains valid for the write path and protocol details).
+
+### Configuration screen
+
+- Upstream KOSync server URL
+- Username
+- KOReader-sync password (**a separate credential** from any
+  server-account password — it is the password whose MD5 is the
+  `x-auth-key`)
+- Proxy listen port
+- Sync status / last-forwarded state (last sync time, last forwarded
+  update, queued-update count, last error)
+- Battery-whitelist setup step (see Listener model)
+
+## Build & install
+
+GitHub Actions builds a release APK on tagged releases and publishes
+it to GitHub Releases, so the app can be installed and auto-updated
+via **Obtainium**. Release signing is wired to GitHub Actions secrets
+(`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`);
+no keystore is committed to the repo.
 
 ## Status
 
-Viability investigation in progress — see VIABILITY.md (forthcoming)
-for the protocol evidence, the Onyx write spec, risks, verdict, and
-the first end-to-end milestone.
+Proxy architecture adopted. Supersedes the
+original companion-app (pull/poll) design — see "Superseded design"
+below. VIABILITY.md's protocol and Onyx-write evidence carries over;
+its polling architecture does not.
+
+## Superseded design
+
+The original design was a standalone companion app that *pulled*
+progress from the KOSync server per book hash on a schedule and wrote
+it into the Boox library. It was viable (VIABILITY.md, 2026-12-14,
+"VIABLE WITH CAVEATS") but required periodic polling — exactly the
+battery cost the proxy design eliminates. The companion design is
+**superseded** and retained in git history for reference only.
 
 ## Target
 
