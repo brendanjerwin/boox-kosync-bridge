@@ -36,7 +36,10 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;35.0.0" "build-tools;34.0.0"
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -78,8 +81,8 @@ jobs:
           EXPECTED: ${{ vars.EXPECTED_CERT_SHA256 }}
         run: |
           if [ -n "${KEYSTORE_FILE:-}" ] && [ -n "$EXPECTED" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" > /dev/null
-            APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+            echo "Using apksigner: $APKSIGNER"
             for apk in dist/*.apk; do
               FP=$("$APKSIGNER" verify --print-certs "$apk" | grep "certificate SHA-256 digest" | awk '{print $NF}')
               echo "$apk signer SHA-256: $FP"
