@@ -8,9 +8,12 @@ import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.BookHash
 import com.booxkosync.bridge.domain.EndpointReachabilityProbe
 import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
+import com.booxkosync.bridge.domain.LocalProgressFingerprint
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ProgressSnapshot
 import com.booxkosync.bridge.domain.ReachabilityProbeResult
 import com.booxkosync.bridge.domain.ServerEndpoint
 import com.booxkosync.bridge.domain.TailnetConnectionBudget
@@ -26,9 +29,10 @@ import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
 import com.booxkosync.bridge.queue.FlushOutcome
-import com.booxkosync.bridge.queue.InMemoryProgressBaselineStore
+import com.booxkosync.bridge.queue.InMemoryProgressSyncStateStore
 import com.booxkosync.bridge.queue.InMemorySyncStatusRecorder
 import com.booxkosync.bridge.queue.InMemoryUpdateQueueStore
+import com.booxkosync.bridge.queue.RecordingOnyxLibrarySink
 import com.booxkosync.bridge.queue.RetryScheduler
 import com.booxkosync.bridge.queue.UpstreamQueueFlusher
 import com.booxkosync.bridge.tailnet.TestTailnetEnsurers
@@ -57,8 +61,8 @@ import java.util.concurrent.locks.ReentrantLock
 
 /**
  * End-to-end proxy tests against BOTH the generated Grimmory stub AND a
- * generic reference koreader-sync-server-style upstream, plus monotonic
- * forward-only baseline regression protection.
+ * generic reference koreader-sync-server-style upstream, plus newest-timestamp-wins
+ * conflict resolution across pull, push, and offline queue replay.
  */
 class KosyncProxyIntegrationTest {
 
@@ -70,11 +74,14 @@ class KosyncProxyIntegrationTest {
     private lateinit var upstreamClient: OkHttpClient
     private lateinit var forwarder: OkHttpUpstreamForwarder
     private lateinit var queueStore: InMemoryUpdateQueueStore
-    private lateinit var baselineStore: InMemoryProgressBaselineStore
+    private lateinit var syncStateStore: InMemoryProgressSyncStateStore
     private lateinit var statusRecorder: InMemorySyncStatusRecorder
-    private lateinit var onyxCalls: CopyOnWriteArrayList<Pair<KosyncProtocol.ProgressPayload, Boolean>>
+    private lateinit var onyxCalls: CopyOnWriteArrayList<Pair<KosyncProtocol.ProgressPayload, EpochSeconds?>>
     private lateinit var retryCount: AtomicInteger
     private lateinit var httpClient: OkHttpClient
+
+    @Volatile
+    private var currentClockMs: Long = 1790007000_000L
 
     @Volatile
     private var upstreamUrlOverride: BaseUrl? = null
@@ -94,6 +101,7 @@ class KosyncProxyIntegrationTest {
 
     private fun hash(s: String): BookHash = requireNotNull(BookHash.parse(s))
     private fun pct(v: Double): ProgressFraction = requireNotNull(ProgressFraction.of(v))
+    private fun ts(sec: Long): EpochSeconds = requireNotNull(EpochSeconds.ofPositive(sec))
 
     @Before
     fun setUp() {
@@ -101,6 +109,7 @@ class KosyncProxyIntegrationTest {
         upstream = MockWebServer()
         upstream.dispatcher = dispatcher
         upstream.start()
+        currentClockMs = 1790007000_000L
         upstreamUrlOverride = BaseUrl.parseOrNull(upstream.url(GrimmoryContract.ROUTE_PREFIX).toString())
         configUsernameOverride = GrimmoryContract.FIXTURE_USERNAME
         configAuthKeyOverride = requireNotNull(KosyncAuthKey.parseHex(GrimmoryContract.FIXTURE_STORED_MD5))
@@ -108,7 +117,7 @@ class KosyncProxyIntegrationTest {
         tailnetEnsurerOverride = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
 
         queueStore = InMemoryUpdateQueueStore()
-        baselineStore = InMemoryProgressBaselineStore()
+        syncStateStore = InMemoryProgressSyncStateStore()
         statusRecorder = InMemorySyncStatusRecorder()
         onyxCalls = CopyOnWriteArrayList()
         retryCount = AtomicInteger(0)
@@ -129,13 +138,13 @@ class KosyncProxyIntegrationTest {
         val fakeOnyx = object : OnyxLibrarySink {
             override fun applyProgress(
                 payload: KosyncProtocol.ProgressPayload,
-                protectNewerLocal: Boolean
+                lastSyncedTimestamp: EpochSeconds?
             ): OnyxWriteResult {
-                onyxCalls.add(payload to protectNewerLocal)
+                onyxCalls.add(payload to lastSyncedTimestamp)
                 onyxResultOverride?.let { return it(payload) }
                 val mapping = KosyncProtocol.mapPercentageToOnyx(
                     payload.percentage,
-                    payload.timestamp?.toMillis() ?: EpochMillis(1790007000_000L)
+                    payload.timestamp?.toMillis()
                 ) ?: return OnyxWriteResult.Ignored("zero")
                 return OnyxWriteResult.Updated(
                     bookTitle = "Dune.epub",
@@ -177,8 +186,8 @@ class KosyncProxyIntegrationTest {
             queueStore = queueStore,
             forwarder = forwarder,
             retryScheduler = fakeScheduler,
-            baselineStore = baselineStore,
-            clock = { EpochMillis(1790007000_000L) },
+            syncStateStore = syncStateStore,
+            clock = { EpochMillis(currentClockMs) },
             flushLock = flushLock
         )
 
@@ -208,126 +217,193 @@ class KosyncProxyIntegrationTest {
     }
 
     // -------------------------------------------------------------------------
-    // Finding #1 (F-00): Monotonic Forward-Only Progress Baseline Guard
+    // Timestamp-based KOSync conflict resolution (newest-timestamp-wins)
     // -------------------------------------------------------------------------
 
     @Test
-    fun pull89ThenPush0DropsRegressionLeavesUpstreamUntouchedAndAcksSafely() {
+    fun openBookPullServesNewerServer100PurgesStaleQueued92AndBlocksStalePuts() {
         val doc = "deadbeef0123456789abcdef01234567"
+        // Upstream stands at 100% finished at T = 1790006500
         dispatcher.seedProgress(
             doc,
-            """{"document":"$doc","percentage":0.89,"progress":"/body/p[89]","device":"Boox Reader","device_id":"dev1","timestamp":1790006500}"""
+            """{"document":"$doc","percentage":1.0,"progress":"/body/p[500]","device":"Phone","device_id":"phone-1","timestamp":1790006500}"""
+        )
+        // Local device had stale 92% from earlier offline session T = 1790005000
+        queueStore.enqueueOrReplace(
+            document = hash(doc),
+            requestBody = """{"document":"$doc","percentage":0.92,"progress":"/body/p[460]","device":"Boox","device_id":"dev1"}""",
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
+            contentType = "application/json",
+            percentage = pct(0.92),
+            eventTimestamp = ts(1790005000L),
+            createdAt = EpochMillis(1790005000_000L),
+            initialError = "offline"
+        )
+        syncStateStore.recordLocal(
+            hash(doc),
+            LocalProgressFingerprint(progress = "/body/p[460]", percentage = pct(0.92), timestamp = ts(1790005000L))
         )
 
-        // 1. Reader pulls 89% -> sets persisted baseline = 0.89
+        // 1. Open-book GET pulls 100%, purges stale queued 92%, and updates Onyx
         httpClient.newCall(proxyRequest("/syncs/progress/$doc").get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
-            assertTrue(resp.body!!.string().contains("0.89"))
+            val body = JSONObject(resp.body!!.string())
+            assertEquals(1.0, body.getDouble("percentage"), 1e-6)
+            assertEquals(1790006500L, body.getLong("timestamp"))
         }
-        assertEquals(pct(0.89), baselineStore.getBaseline(hash(doc)))
-        assertEquals(1, dispatcher.recordedRequests.size)
+        assertEquals(0, queueStore.count())
+        assertEquals(ts(1790006500L), syncStateStore.getState(hash(doc))!!.lastRemote!!.timestamp)
+        assertEquals(1, onyxCalls.size)
+        assertEquals(pct(1.0), onyxCalls[0].first.percentage)
+        assertEquals(ts(1790005000L), onyxCalls[0].second)
         onyxCalls.clear()
 
-        // 2. Fresh launcher-opened Kobalt pushes 0% -> MUST be dropped, upstream UNTOUCHED, safe 200 ack
-        val zeroPut = """{"document":"$doc","percentage":0.0,"progress":"/body/p[1]","device":"Boox Reader","device_id":"dev1"}"""
+        // 2. Untimestamped re-send of stale 92% preserves original ts=1790005000 -> blocked!
+        val staleResend = """{"document":"$doc","percentage":0.92,"progress":"/body/p[460]","device":"Boox","device_id":"dev1"}"""
         httpClient.newCall(
-            proxyRequest("/syncs/progress").put(zeroPut.toRequestBody("application/json".toMediaType())).build()
+            proxyRequest("/syncs/progress").put(staleResend.toRequestBody("application/json".toMediaType())).build()
         ).execute().use { resp ->
             assertEquals(200, resp.code)
-            assertEquals("regression", resp.header("X-Boox-KOSync-Dropped"))
+            assertEquals("stale", resp.header("X-Boox-KOSync-Dropped"))
             val ack = JSONObject(resp.body!!.string())
             assertEquals(doc, ack.getString("document"))
-            assertTrue(ack.getLong("timestamp") > 0L)
+            assertEquals(1790006500L, ack.getLong("timestamp"))
         }
 
-        // Upstream received ZERO PUTs (still only the 1 GET); queue empty; Onyx untouched
-        assertEquals(1, dispatcher.recordedRequests.size)
+        // 3. Explicitly timestamped older PUT (ts=1790006000 < 1790006500) -> blocked!
+        val explicitStale = """{"document":"$doc","percentage":0.95,"progress":"/body/p[475]","timestamp":1790006000}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress").put(explicitStale.toRequestBody("application/json".toMediaType())).build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("stale", resp.header("X-Boox-KOSync-Dropped"))
+        }
+
+        // Upstream received ZERO PUTs (only the initial GET)!
+        assertEquals(0, dispatcher.recordedRequests.count { it.method == "PUT" })
         assertEquals(0, queueStore.count())
-        assertEquals(0, onyxCalls.size)
-        val err = statusRecorder.getStatus().lastError
-        assertTrue("error must record dropped 0% regression: $err", err.contains("0%"))
-        assertTrue("error must record baseline 89%: $err", err.contains("89%"))
     }
 
     @Test
-    fun pull89ThenPush91ForwardsAndAdvancesBaselineThenRejects90() {
+    fun newerLocalProgressBothHigherAndLowerPercentRereadPushesUpAndServesOnPull() {
         val doc = "abcdef0123456789abcdef0123456789"
         dispatcher.seedProgress(
             doc,
-            """{"document":"$doc","percentage":0.89,"progress":"/body/p[89]","timestamp":1790006500}"""
+            """{"document":"$doc","percentage":1.0,"progress":"/body/p[500]","timestamp":1790006500}"""
         )
 
-        // Pull 89%
+        // 1. Pull 100% @ 1790006500
         httpClient.newCall(proxyRequest("/syncs/progress/$doc").get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
         }
-        assertEquals(pct(0.89), baselineStore.getBaseline(hash(doc)))
 
-        // Push 91% -> forwarded, baseline advances to 91%
-        val forwardPut = """{"document":"$doc","percentage":0.91,"progress":"/body/p[91]"}"""
+        // 2. Legitimate re-read to chapter 2 (15%) at newer ts=1790007000 -> MUST push up (no percentage heuristic!)
+        currentClockMs = 1790007000_000L
+        val rereadPut = """{"document":"$doc","percentage":0.15,"progress":"/body/ch2/p[1]"}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress").put(rereadPut.toRequestBody("application/json".toMediaType())).build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertNull(resp.header("X-Boox-KOSync-Dropped"))
+            assertTrue(resp.body!!.string().contains(GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE))
+        }
+        assertEquals(1, dispatcher.recordedRequests.count { it.method == "PUT" })
+        assertEquals(pct(0.15), syncStateStore.getState(hash(doc))!!.lastRemote!!.percentage)
+
+        // 3. Subsequent newer forward progress 25% at ts=1790007010 -> pushes up!
+        currentClockMs = 1790007010_000L
+        val forwardPut = """{"document":"$doc","percentage":0.25,"progress":"/body/ch3/p[5]"}"""
         httpClient.newCall(
             proxyRequest("/syncs/progress").put(forwardPut.toRequestBody("application/json".toMediaType())).build()
         ).execute().use { resp ->
             assertEquals(200, resp.code)
-            assertTrue(resp.body!!.string().contains(GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE))
+            assertNull(resp.header("X-Boox-KOSync-Dropped"))
         }
-        assertEquals(pct(0.91), baselineStore.getBaseline(hash(doc)))
-        assertEquals(2, dispatcher.recordedRequests.size)
+        assertEquals(2, dispatcher.recordedRequests.count { it.method == "PUT" })
 
-        // Subsequent push 90% (below new 91% baseline) -> dropped!
-        val regressPut = """{"document":"$doc","percentage":0.90,"progress":"/body/p[90]"}"""
-        httpClient.newCall(
-            proxyRequest("/syncs/progress").put(regressPut.toRequestBody("application/json".toMediaType())).build()
-        ).execute().use { resp ->
-            assertEquals(200, resp.code)
-            assertEquals("regression", resp.header("X-Boox-KOSync-Dropped"))
-        }
-        assertEquals(2, dispatcher.recordedRequests.size)
-        assertTrue(statusRecorder.getStatus().lastError.contains("90%"))
-        assertTrue(statusRecorder.getStatus().lastError.contains("91%"))
-    }
-
-    @Test
-    fun pushWithNoPriorBaselineForwardsNormallyAndEstablishesBaseline() {
-        val doc = "11112222333344445555666677778888"
-        val firstPut = """{"document":"$doc","percentage":0.15,"progress":"/body/p[15]"}"""
-        httpClient.newCall(
-            proxyRequest("/syncs/progress").put(firstPut.toRequestBody("application/json".toMediaType())).build()
-        ).execute().use { resp ->
-            assertEquals(200, resp.code)
-            assertTrue(resp.body!!.string().contains(GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE))
-        }
-        assertEquals(1, dispatcher.recordedRequests.size)
-        assertEquals(pct(0.15), baselineStore.getBaseline(hash(doc)))
-
-        // Subsequent 5% push is blocked against the newly established 15% baseline
-        val regPut = """{"document":"$doc","percentage":0.05,"progress":"/body/p[5]"}"""
-        httpClient.newCall(
-            proxyRequest("/syncs/progress").put(regPut.toRequestBody("application/json".toMediaType())).build()
-        ).execute().use { resp ->
-            assertEquals(200, resp.code)
-            assertEquals("regression", resp.header("X-Boox-KOSync-Dropped"))
-        }
-        assertEquals(1, dispatcher.recordedRequests.size)
-    }
-
-    @Test
-    fun queuedGetFallbackBelowBaselineIsDroppedAndNotServed() {
-        val doc = "fedcba9876543210fedcba9876543210"
-        baselineStore.recordForwardProgress(hash(doc), pct(0.89), EpochMillis(1000L))
+        // 4. Local queued item strictly newer than server (ts=1790008000 > server ts=1790006500) wins on GET!
+        dispatcher.seedProgress(
+            doc,
+            """{"document":"$doc","percentage":0.25,"progress":"/body/ch3/p[5]","timestamp":1790007010}"""
+        )
         queueStore.enqueueOrReplace(
             document = hash(doc),
-            requestBody = """{"document":"$doc","percentage":0.40,"progress":"p40"}""",
+            requestBody = """{"document":"$doc","percentage":0.35,"progress":"/body/ch4/p[1]"}""",
             acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
-            percentage = pct(0.40),
-            createdAt = EpochMillis(2000L),
+            percentage = pct(0.35),
+            eventTimestamp = ts(1790008000L),
+            createdAt = EpochMillis(1790008000_000L),
+            initialError = "offline"
+        )
+        httpClient.newCall(proxyRequest("/syncs/progress/$doc").get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("true", resp.header("X-Boox-KOSync-From-Queue"))
+            val body = JSONObject(resp.body!!.string())
+            assertEquals(0.35, body.getDouble("percentage"), 1e-6)
+            assertEquals(1790008000L, body.getLong("timestamp"))
+        }
+    }
+
+    @Test
+    fun missingOrInvalidTimestampErrorsExplicitlyWithoutDefaultingToNow() {
+        val doc = "11112222333344445555666677778888"
+
+        // 1. Explicit invalid timestamp on PUT (null or 0) -> 400 error, NEVER forwarded or queued
+        for (badBody in listOf(
+            """{"document":"$doc","percentage":0.5,"progress":"/body/p[50]","timestamp":null}""",
+            """{"document":"$doc","percentage":0.5,"progress":"/body/p[50]","timestamp":0}""",
+            """{"document":"$doc","percentage":0.5,"progress":"/body/p[50]","timestamp":-10}"""
+        )) {
+            httpClient.newCall(
+                proxyRequest("/syncs/progress").put(badBody.toRequestBody("application/json".toMediaType())).build()
+            ).execute().use { resp ->
+                assertEquals(400, resp.code)
+                assertTrue(resp.body!!.string().contains("timestamp", ignoreCase = true))
+            }
+        }
+        assertEquals(0, dispatcher.recordedRequests.size)
+        assertEquals(0, queueStore.count())
+
+        // 2. Remote GET returning reading progress without a usable timestamp -> 502 error, NEVER defaults to now
+        dispatcher.seedProgress(
+            doc,
+            """{"document":"$doc","percentage":0.80,"progress":"/body/p[80]"}"""
+        )
+        httpClient.newCall(proxyRequest("/syncs/progress/$doc").get().build()).execute().use { resp ->
+            assertEquals(502, resp.code)
+            assertTrue(resp.body!!.string().contains("timestamp", ignoreCase = true))
+        }
+        assertEquals(0, onyxCalls.size)
+        assertTrue(statusRecorder.getStatus().lastError.contains("timestamp", ignoreCase = true))
+    }
+
+    @Test
+    fun queuedGetFallbackOlderThanSyncedRemoteIsDroppedAndNotServed() {
+        val doc = "fedcba9876543210fedcba9876543210"
+        syncStateStore.recordRemote(
+            ProgressSnapshot(
+                document = hash(doc),
+                progress = "/body/p[500]",
+                percentage = pct(1.0),
+                timestamp = ts(1790002000L),
+                rawBody = """{"document":"$doc","percentage":1.0,"progress":"/body/p[500]","timestamp":1790002000}"""
+            )
+        )
+        queueStore.enqueueOrReplace(
+            document = hash(doc),
+            requestBody = """{"document":"$doc","percentage":0.92,"progress":"/body/p[460]"}""",
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
+            contentType = "application/json",
+            percentage = pct(0.92),
+            eventTimestamp = ts(1790001000L),
+            createdAt = EpochMillis(1790001000_000L),
             initialError = "offline"
         )
         upstreamUrlOverride = null
 
         httpClient.newCall(proxyRequest("/syncs/progress/$doc").get().build()).execute().use { resp ->
-            assertEquals("stale queued fallback below baseline must NOT be served", 502, resp.code)
+            assertEquals("stale queued fallback older than synced remote must NOT be served", 502, resp.code)
         }
         assertEquals(0, queueStore.count())
     }
@@ -365,7 +441,7 @@ class KosyncProxyIntegrationTest {
         assertEquals(1, onyxCalls.size)
         assertEquals("59d481d168cca6267322f150c5f6a2a3", onyxCalls[0].first.document.value)
         assertEquals(0.42, onyxCalls[0].first.percentage!!.value, 1e-6)
-        assertFalse(onyxCalls[0].second)
+        assertNull(onyxCalls[0].second)
 
         val recorded = dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)
         assertEquals("PUT", recorded?.method)
@@ -459,7 +535,8 @@ class KosyncProxyIntegrationTest {
 
     @Test
     fun prefixedLocalClientUrlsNormalizeToCanonicalUpstreamPaths() {
-        val bodyJson = """{"document":"prefixeddoc1234567890abcdef12345","percentage":0.6,"progress":"p60"}"""
+        // Explicit timestamp so GrimmoryStubDispatcher (which echoes stored PUT fields) returns a timestamped GET.
+        val bodyJson = """{"document":"prefixeddoc1234567890abcdef12345","percentage":0.6,"progress":"p60","timestamp":1790006800}"""
         httpClient.newCall(
             proxyRequest("/api/koreader/syncs/progress").put(bodyJson.toRequestBody("application/json".toMediaType())).build()
         ).execute().use { resp -> assertEquals(200, resp.code) }
@@ -469,8 +546,9 @@ class KosyncProxyIntegrationTest {
             assertTrue(resp.body!!.string().contains("0.6"))
         }
 
-        assertEquals(GrimmoryContract.ROUTE_PREFIX + GrimmoryContract.PROGRESS_PUT_PATH, dispatcher.recordedRequests[0].path)
-        assertEquals(GrimmoryContract.ROUTE_PREFIX + "/syncs/progress/prefixeddoc1234567890abcdef12345", dispatcher.recordedRequests[1].path)
+        val paths = dispatcher.recordedRequests.map { it.method to it.path }
+        assertTrue(paths.contains("PUT" to (GrimmoryContract.ROUTE_PREFIX + GrimmoryContract.PROGRESS_PUT_PATH)))
+        assertTrue(paths.contains("GET" to (GrimmoryContract.ROUTE_PREFIX + "/syncs/progress/prefixeddoc1234567890abcdef12345")))
     }
 
     @Test
@@ -598,7 +676,8 @@ class KosyncProxyIntegrationTest {
         assertEquals(1, onyxCalls.size)
         assertEquals("abcd1234", onyxCalls[0].first.document.value)
         assertEquals(0.78, onyxCalls[0].first.percentage!!.value, 1e-6)
-        assertTrue(onyxCalls[0].second)
+        assertNull(onyxCalls[0].second)
+        assertEquals(ts(1790006500L), syncStateStore.getState(hash("abcd1234"))!!.lastRemote!!.timestamp)
 
         val recorded = dispatcher.lastRequestTo("/syncs/progress/abcd1234")
         assertEquals(GrimmoryContract.FIXTURE_USERNAME, recorded?.getHeader(GrimmoryContract.HEADER_USER))
@@ -613,7 +692,8 @@ class KosyncProxyIntegrationTest {
             acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = pct(0.33),
-            createdAt = EpochMillis(1000L),
+            eventTimestamp = ts(1790001000L),
+            createdAt = EpochMillis(1790001000_000L),
             initialError = "offline"
         )
         configAuthKeyOverride = requireNotNull(KosyncAuthKey.parseHex("5f4dcc3b5aa765d61d8327deb882cf99"))
@@ -721,7 +801,8 @@ class KosyncProxyIntegrationTest {
             acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = pct(0.20),
-            createdAt = EpochMillis(1000L),
+            eventTimestamp = ts(1790001000L),
+            createdAt = EpochMillis(1790001000_000L),
             initialError = "offline"
         )
         queueStore.enqueueOrReplace(
@@ -730,7 +811,8 @@ class KosyncProxyIntegrationTest {
             acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
             contentType = "application/json",
             percentage = pct(0.35),
-            createdAt = EpochMillis(2000L),
+            eventTimestamp = ts(1790002000L),
+            createdAt = EpochMillis(1790002000_000L),
             initialError = "offline"
         )
         assertEquals(2, queueStore.count())
@@ -837,6 +919,7 @@ class KosyncProxyIntegrationTest {
         )
 
         for (rawBody in bodies) {
+            currentClockMs += 1_000L
             httpClient.newCall(
                 proxyRequest("/syncs/progress")
                     .put(rawBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -908,8 +991,9 @@ class KosyncProxyIntegrationTest {
             statusRecorder = statusRecorder,
             queueStore = queueStore,
             forwarder = forwarder,
-            baselineStore = baselineStore,
-            clock = { EpochMillis(1_790_000_005_000L) },
+            syncStateStore = syncStateStore,
+            onyxSink = RecordingOnyxLibrarySink(),
+            clock = { EpochMillis(1_790_008_000_000L) },
             flushLock = flushLock
         ).flushAll(skipIfBusy = false)
         assertEquals(FlushOutcome.AllFlushed(2), flushOutcome)
@@ -939,52 +1023,54 @@ class KosyncProxyIntegrationTest {
                 assertEquals(200, resp.code)
                 assertEquals(customGetBody, resp.body!!.string())
             }
-            assertEquals(pct(0.75), baselineStore.getBaseline(hash(docHash)))
+            assertEquals(pct(0.75), syncStateStore.getState(hash(docHash))!!.lastRemote!!.percentage)
         } finally {
             customServer.shutdown()
         }
     }
 
     @Test
-    fun baselineGuardDropsRegressedMetadataPutAndForwardsEqualOrHigherMetadataPutVerbatim() {
+    fun timestampGuardDropsStaleMetadataPutAndForwardsNewerMetadataPutVerbatim() {
         val docHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         dispatcher.seedProgress(
             docHash,
-            """{"document":"$docHash","progress":"/body/p[89]","percentage":0.89,"device":"Kobalt","device_id":"same-dev","timestamp":1790000100}"""
+            """{"document":"$docHash","progress":"/body/p[89]","percentage":0.89,"device":"Kobalt","device_id":"same-dev","timestamp":1790005000}"""
         )
 
-        // 1. Pull 89% -> establishes persisted baseline
+        // 1. Pull 89% @ 1790005000 -> records remote timestamp
         httpClient.newCall(proxyRequest("/syncs/progress/$docHash").get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
         }
-        assertEquals(pct(0.89), baselineStore.getBaseline(hash(docHash)))
+        assertEquals(ts(1790005000L), syncStateStore.getState(hash(docHash))!!.lastRemote!!.timestamp)
 
-        // 2. Push 0% WITH metadata + unknown fields -> dropped cleanly, upstream untouched, queue empty
-        val regressedWithMeta = """{"document":"$docHash","progress":"/body/p[1]","percentage":0.0,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":1}"""
+        // 2. Stale PUT WITH metadata + unknown fields (older explicit timestamp) -> dropped cleanly
+        val staleWithMeta = """{"document":"$docHash","progress":"/body/p[1]","percentage":0.0,"timestamp":1790004000,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":1}"""
         httpClient.newCall(
             proxyRequest("/syncs/progress")
-                .put(regressedWithMeta.toRequestBody("application/json".toMediaType()))
+                .put(staleWithMeta.toRequestBody("application/json".toMediaType()))
                 .build()
         ).execute().use { resp ->
             assertEquals(200, resp.code)
-            assertEquals("regression", resp.header("X-Boox-KOSync-Dropped"))
+            assertEquals("stale", resp.header("X-Boox-KOSync-Dropped"))
         }
         assertEquals(0, dispatcher.recordedRequests.count { it.method == "PUT" })
         assertEquals(0, queueStore.count())
 
-        // 3. Push equal 89% WITH metadata (e.g. user just enabled send_metadata) -> forwarded byte-for-byte!
-        val equalWithMeta = """{"document":"$docHash","progress":"/body/p[89]","percentage":0.89,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":2}"""
+        // 3. Newer re-read PUT (lower percentage 12%!) WITH metadata -> forwarded byte-for-byte!
+        currentClockMs = 1790007001_000L
+        val rereadWithMeta = """{"document":"$docHash","progress":"/body/p[12]","percentage":0.12,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":2}"""
         httpClient.newCall(
             proxyRequest("/syncs/progress")
-                .put(equalWithMeta.toRequestBody("application/json".toMediaType()))
+                .put(rereadWithMeta.toRequestBody("application/json".toMediaType()))
                 .build()
         ).execute().use { resp ->
             assertEquals(200, resp.code)
             assertNull(resp.header("X-Boox-KOSync-Dropped"))
         }
-        assertEquals(equalWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
+        assertEquals(rereadWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
 
-        // 4. Push higher 91% WITH metadata -> forwarded byte-for-byte & advances baseline
+        // 4. Newer higher 91% WITH metadata -> forwarded byte-for-byte & updates remote timestamp
+        currentClockMs = 1790007002_000L
         val higherWithMeta = """{"document":"$docHash","progress":"/body/p[91]","percentage":0.91,"device":"Kobalt","device_id":"same-dev","metadata":{"filename":"Book.epub","title":"Book","authors":"Author"},"extra":3}"""
         httpClient.newCall(
             proxyRequest("/syncs/progress")
@@ -994,7 +1080,7 @@ class KosyncProxyIntegrationTest {
             assertEquals(200, resp.code)
         }
         assertEquals(higherWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
-        assertEquals(pct(0.91), baselineStore.getBaseline(hash(docHash)))
+        assertEquals(pct(0.91), syncStateStore.getState(hash(docHash))!!.lastRemote!!.percentage)
     }
 
     @Test
@@ -1106,7 +1192,7 @@ class KosyncProxyIntegrationTest {
         assertEquals(1, connectIntents)
         assertEquals(2, probeCount)
         assertEquals(0, queueStore.count())
-        assertEquals(pct(0.55), baselineStore.getBaseline(hash(docHash)))
+        assertEquals(pct(0.55), syncStateStore.getState(hash(docHash))!!.lastRemote!!.percentage)
         assertEquals(thirdPut, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
     }
 }

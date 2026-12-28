@@ -34,9 +34,13 @@ KOSync-compatible server — including `sync.koreader.rocks`, self-hosted
   before forwarding (keeping updates queued if the tunnel cannot be raised).
   LAN and public servers bypass Tailscale handling completely, with zero idle
   timers or polling.
-- **Forward-only progress baseline guard:** persists a per-document high-water
-  baseline across restarts so a freshly opened reader session at `0%` cannot
-  overwrite newer upstream reading progress.
+- **Timestamp-based newest-wins sync reconciliation:** pull merges, live
+  pushes, offline queue replays, and Onyx Library updates compare the records'
+  own KOSync timestamps (never percentage heuristics, arrival order, or
+  file-open times). Stale local progress preserves its original timestamp so it
+  cannot clobber newer upstream progress, while genuinely newer progress —
+  including re-reading an earlier chapter — pushes cleanly. Missing or invalid
+  timestamps surface as explicit errors rather than defaulting to `now`.
 - **Opaque raw-body forwarding:** progress payloads — including optional
   Kobalt/KOReader `metadata` (`filename`, `title`, `authors`) and any custom
   server fields — pass through byte-for-byte intact on both live and queued

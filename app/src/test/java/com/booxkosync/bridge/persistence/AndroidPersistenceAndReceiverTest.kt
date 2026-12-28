@@ -9,9 +9,12 @@ import com.booxkosync.bridge.data.ConfigStore
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.BookHash
 import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
+import com.booxkosync.bridge.domain.LocalProgressFingerprint
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ProgressSnapshot
 import com.booxkosync.bridge.onyx.BookHashCacheDb
 import com.booxkosync.bridge.onyx.CachedBookHash
 import com.booxkosync.bridge.queue.SqlitePendingUpdateStore
@@ -41,10 +44,11 @@ class AndroidPersistenceAndReceiverTest {
     private fun appContext(): Context = RuntimeEnvironment.getApplication()
     private fun hash(s: String): BookHash = requireNotNull(BookHash.parse(s))
     private fun pct(v: Double): ProgressFraction = requireNotNull(ProgressFraction.of(v))
+    private fun ts(sec: Long): EpochSeconds = requireNotNull(EpochSeconds.ofPositive(sec))
 
     @Test
-    fun sqlitePendingStoreMigratesV1SchemaNonDestructivelyDroppingCredentialsAndCreatingBaselines() {
-        val dbName = "migration_v1_to_v3_test.db"
+    fun sqlitePendingStoreMigratesV1SchemaNonDestructivelyDroppingCredentialsAndCreatingSyncState() {
+        val dbName = "migration_v1_to_v4_test.db"
         val ctx = appContext()
         ctx.deleteDatabase(dbName)
 
@@ -74,9 +78,9 @@ class AndroidPersistenceAndReceiverTest {
                     INSERT INTO pending_updates
                     (document, request_path, request_body, auth_user, auth_key, accept_header, content_type, percentage, created_at_ms, attempt_count, last_error)
                     VALUES
-                    ('DOCA', '/syncs/progress', '{"document":"doca","percentage":0.2}', 'leaked-user', 'leaked-key', 'application/vnd.koreader.v1+json', 'application/json', 0.2, 1000, 1, 'err1'),
-                    ('doca', '/syncs/progress', '{"document":"doca","percentage":0.6}', 'leaked-user', 'leaked-key', 'application/vnd.koreader.v1+json', 'application/json', 0.6, 2000, 0, 'err2'),
-                    ('DocB', '/syncs/progress', '{"document":"docb","percentage":0.4}', 'other-user', 'other-key', NULL, NULL, 0.4, 1500, 2, 'err3')
+                    ('DOCA', '/syncs/progress', '{"document":"doca","percentage":0.2}', 'leaked-user', 'leaked-key', 'application/vnd.koreader.v1+json', 'application/json', 0.2, 1000000, 1, 'err1'),
+                    ('doca', '/syncs/progress', '{"document":"doca","percentage":0.6}', 'leaked-user', 'leaked-key', 'application/vnd.koreader.v1+json', 'application/json', 0.6, 2000000, 0, 'err2'),
+                    ('DocB', '/syncs/progress', '{"document":"docb","percentage":0.4}', 'other-user', 'other-key', NULL, NULL, 0.4, 1500000, 2, 'err3')
                     """.trimIndent()
                 )
             }
@@ -85,17 +89,19 @@ class AndroidPersistenceAndReceiverTest {
         }
         v1Helper.writableDatabase.close()
 
-        // Open with current v3 store -> triggers v1 -> v2 -> v3 upgrade
+        // Open with current v4 store -> triggers v1 -> v2 -> v3 -> v4 upgrade
         val store = SqlitePendingUpdateStore(ctx, dbName)
         store.use { s ->
             val pending = s.listPending()
             assertEquals("must preserve latest row per lowercased document", 2, pending.size)
             assertEquals(hash("docb"), pending[0].document)
             assertEquals(0.4, pending[0].percentage!!.value, 1e-6)
+            assertEquals(ts(1500L), pending[0].eventTimestamp)
             assertEquals(hash("doca"), pending[1].document)
             assertEquals(0.6, pending[1].percentage!!.value, 1e-6)
+            assertEquals(ts(2000L), pending[1].eventTimestamp)
 
-            // Verify dead credential columns are completely gone from schema
+            // Verify dead credential columns are completely gone and event_timestamp_sec exists
             val columns = mutableSetOf<String>()
             s.readableDatabase.rawQuery("PRAGMA table_info(pending_updates)", null).use { c ->
                 while (c.moveToNext()) columns.add(c.getString(1))
@@ -103,30 +109,107 @@ class AndroidPersistenceAndReceiverTest {
             assertFalse("auth_user column must be scrubbed", columns.contains("auth_user"))
             assertFalse("auth_key column must be scrubbed", columns.contains("auth_key"))
             assertFalse("request_path column must be scrubbed", columns.contains("request_path"))
+            assertTrue("event_timestamp_sec column must exist", columns.contains("event_timestamp_sec"))
 
-            // Verify progress_baselines table created in v3 works
-            assertNull(s.getBaseline(hash("doca")))
-            s.recordForwardProgress(hash("doca"), pct(0.89), EpochMillis(5000L))
-            assertEquals(pct(0.89), s.getBaseline(hash("doca")))
+            // Verify sync_state table created in v4 works
+            assertNull(s.getState(hash("doca")))
+            s.recordRemote(
+                ProgressSnapshot(
+                    document = hash("doca"),
+                    progress = "/body/p[89]",
+                    percentage = pct(0.89),
+                    timestamp = ts(5000L),
+                    rawBody = """{"document":"doca","percentage":0.89,"timestamp":5000}"""
+                )
+            )
+            assertEquals(ts(5000L), s.getState(hash("doca"))!!.lastRemote!!.timestamp)
         }
         ctx.deleteDatabase(dbName)
     }
 
     @Test
-    fun sqlitePendingStoreCoalescesPersistsBaselinesAcrossRestartAndDoesNotCollideNullDocs() {
-        val dbName = "queue_and_baseline_test.db"
+    fun sqlitePendingStoreMigratesV3BaselinesAndPendingTimestampsIntoV4SyncState() {
+        val dbName = "migration_v3_to_v4_test.db"
+        val ctx = appContext()
+        ctx.deleteDatabase(dbName)
+
+        val v3Helper = object : SQLiteOpenHelper(ctx, dbName, null, 3) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE pending_updates (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        document TEXT NOT NULL,
+                        request_body TEXT NOT NULL,
+                        accept_header TEXT,
+                        content_type TEXT,
+                        percentage REAL,
+                        created_at_ms INTEGER NOT NULL,
+                        attempt_count INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE progress_baselines (
+                        document TEXT PRIMARY KEY,
+                        percentage REAL NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO pending_updates (document, request_body, percentage, created_at_ms)
+                    VALUES
+                    ('book1', '{"document":"book1","percentage":0.92}', 0.92, 1790001000000),
+                    ('book_zero', '{"document":"book_zero","percentage":0.5}', 0.5, 500)
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO progress_baselines (document, percentage, updated_at_ms)
+                    VALUES ('BOOK1', 0.92, 1790001000000)
+                    """.trimIndent()
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v3Helper.writableDatabase.close()
+
+        SqlitePendingUpdateStore(ctx, dbName).use { store ->
+            val b1 = store.findLatestForDocument(hash("book1"))!!
+            assertEquals(ts(1790001000L), b1.eventTimestamp)
+            val bZero = store.findLatestForDocument(hash("book_zero"))!!
+            assertNull("sub-second epoch (<1000ms) must migrate as null rather than 0", bZero.eventTimestamp)
+
+            val state = store.getState(hash("book1"))!!
+            assertNull(state.lastRemote)
+            assertEquals(ts(1790001000L), state.lastLocal!!.timestamp)
+            assertEquals(pct(0.92), state.lastLocal!!.percentage)
+            assertNull(state.lastLocal!!.progress)
+        }
+        ctx.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun sqlitePendingStoreCoalescesPersistsSyncStateAcrossRestartAndDoesNotCollideNullDocs() {
+        val dbName = "queue_and_sync_state_test.db"
         val ctx = appContext()
         ctx.deleteDatabase(dbName)
 
         SqlitePendingUpdateStore(ctx, dbName).use { store ->
-            assertEquals(1, store.enqueueOrReplace(hash("doc1"), """{"document":"doc1","percentage":0.3}""", "a", "c", pct(0.3), EpochMillis(100L), "e1"))
-            assertEquals(1, store.enqueueOrReplace(hash("doc1"), """{"document":"doc1","percentage":0.7}""", "a", "c", pct(0.7), EpochMillis(200L), "e2"))
+            assertEquals(1, store.enqueueOrReplace(hash("doc1"), """{"document":"doc1","percentage":0.3}""", "a", "c", pct(0.3), ts(100L), EpochMillis(100_000L), "e1"))
+            assertEquals(1, store.enqueueOrReplace(hash("doc1"), """{"document":"doc1","percentage":0.7}""", "a", "c", pct(0.7), ts(200L), EpochMillis(200_000L), "e2"))
             // Null-document rows must not overwrite each other
-            assertEquals(2, store.enqueueOrReplace(null, "raw1", null, null, null, EpochMillis(300L), "e3"))
-            assertEquals(3, store.enqueueOrReplace(null, "raw2", null, null, null, EpochMillis(400L), "e4"))
+            assertEquals(2, store.enqueueOrReplace(null, "raw1", null, null, null, null, EpochMillis(300_000L), "e3"))
+            assertEquals(3, store.enqueueOrReplace(null, "raw2", null, null, null, null, EpochMillis(400_000L), "e4"))
 
             val latest = store.findLatestForDocument(hash("doc1"))!!
             assertEquals(0.7, latest.percentage!!.value, 1e-6)
+            assertEquals(ts(200L), latest.eventTimestamp)
             assertTrue(store.containsId(latest.id))
             store.recordAttemptFailure(latest.id, "retry-err")
             val afterFail = store.findLatestForDocument(hash("doc1"))!!
@@ -136,15 +219,27 @@ class AndroidPersistenceAndReceiverTest {
             assertEquals(2, store.removeByDocument(hash("doc1")))
             assertFalse(store.containsId(latest.id))
 
-            // Monotonic baseline persistence
-            assertEquals(pct(0.89), store.recordForwardProgress(hash("book9"), pct(0.89), EpochMillis(1000L)))
-            assertEquals(pct(0.89), store.recordForwardProgress(hash("book9"), pct(0.20), EpochMillis(2000L)))
-            assertEquals(pct(0.95), store.recordForwardProgress(hash("book9"), pct(0.95), EpochMillis(3000L)))
+            // Timestamp-monotonic sync state persistence (newer lower-% re-read IS accepted, older ts ignored)
+            val book9 = hash("book9")
+            store.recordRemote(ProgressSnapshot(book9, "/body/p[500]", pct(1.0), ts(2000L), """{"document":"book9","percentage":1.0,"timestamp":2000}"""))
+            store.recordRemote(ProgressSnapshot(book9, "/body/p[460]", pct(0.92), ts(1000L), """{"document":"book9","percentage":0.92,"timestamp":1000}"""))
+            assertEquals(ts(2000L), store.getState(book9)!!.lastRemote!!.timestamp)
+            assertEquals(pct(1.0), store.getState(book9)!!.lastRemote!!.percentage)
+
+            // Newer timestamp with lower percentage (re-read) updates remote state cleanly
+            store.recordRemote(ProgressSnapshot(book9, "/body/ch2/p[1]", pct(0.15), ts(3000L), """{"document":"book9","percentage":0.15,"timestamp":3000}"""))
+            store.recordLocal(book9, LocalProgressFingerprint("/body/p[460]", pct(0.92), ts(1000L)))
+            store.recordLocal(book9, LocalProgressFingerprint("/body/p[100]", pct(0.20), ts(500L)))
         }
 
-        // Re-open DB (simulating process/device restart) -> baseline survives!
+        // Re-open DB (simulating process/device restart) -> timestamped sync state survives!
         SqlitePendingUpdateStore(ctx, dbName).use { reopened ->
-            assertEquals(pct(0.95), reopened.getBaseline(hash("book9")))
+            val state = reopened.getState(hash("book9"))!!
+            assertEquals(ts(3000L), state.lastRemote!!.timestamp)
+            assertEquals(pct(0.15), state.lastRemote!!.percentage)
+            assertEquals("/body/ch2/p[1]", state.lastRemote!!.progress)
+            assertEquals(ts(1000L), state.lastLocal!!.timestamp)
+            assertEquals(pct(0.92), state.lastLocal!!.percentage)
             assertEquals(2, reopened.count())
         }
         ctx.deleteDatabase(dbName)
@@ -276,6 +371,7 @@ class AndroidPersistenceAndReceiverTest {
                     acceptHeader = "application/vnd.koreader.v1+json",
                     contentType = "application/json; charset=utf-8",
                     percentage = pct(0.725),
+                    eventTimestamp = ts(1_790_000_000L),
                     createdAt = EpochMillis(1_790_000_000_000L),
                     initialError = "offline"
                 )

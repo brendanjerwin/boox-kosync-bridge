@@ -12,6 +12,9 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.booxkosync.bridge.data.ConfigStore
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
+import com.booxkosync.bridge.onyx.BookHashCacheDb
+import com.booxkosync.bridge.onyx.OnyxBookSyncWriter
+import com.booxkosync.bridge.onyx.OnyxMetadataStore
 import com.booxkosync.bridge.service.KosyncProxyService
 import com.booxkosync.bridge.tailnet.AndroidTailnetConnector
 import java.util.concurrent.TimeUnit
@@ -35,6 +38,12 @@ class UpstreamFlushWorker(
     override fun doWork(): Result {
         val configStore = ConfigStore(applicationContext)
         val queueStore = SqlitePendingUpdateStore.getInstance(applicationContext)
+        val hashCacheDb = BookHashCacheDb.getInstance(applicationContext)
+        val onyxWriter = OnyxBookSyncWriter(
+            context = applicationContext,
+            metadataStore = OnyxMetadataStore(applicationContext),
+            hashCache = hashCacheDb
+        )
 
         return AndroidTailnetConnector.createEnsurer(applicationContext).use { tailnetEnsurer ->
             OkHttpUpstreamForwarder(configStore, tailnetEnsurer).use { forwarder ->
@@ -43,7 +52,8 @@ class UpstreamFlushWorker(
                     statusRecorder = configStore,
                     queueStore = queueStore,
                     forwarder = forwarder,
-                    baselineStore = queueStore
+                    syncStateStore = queueStore,
+                    onyxSink = onyxWriter
                 )
                 val outcome = flusher.flushAll(skipIfBusy = false)
                 KosyncProxyService.notifyQueueCountChanged(applicationContext)

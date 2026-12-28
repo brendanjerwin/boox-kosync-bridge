@@ -7,6 +7,7 @@ import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.EnsureTailnetOutcome
 import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.domain.TailnetAddress
@@ -21,7 +22,7 @@ import com.booxkosync.bridge.onyx.OnyxWriteResult
 import com.booxkosync.bridge.proxy.KosyncProxyEngine
 import com.booxkosync.bridge.proxy.LoopbackProxyServer
 import com.booxkosync.bridge.queue.FlushOutcome
-import com.booxkosync.bridge.queue.InMemoryProgressBaselineStore
+import com.booxkosync.bridge.queue.InMemoryProgressSyncStateStore
 import com.booxkosync.bridge.queue.InMemorySyncStatusRecorder
 import com.booxkosync.bridge.queue.InMemoryUpdateQueueStore
 import com.booxkosync.bridge.queue.RetryScheduler
@@ -236,7 +237,7 @@ object LiveGrimmoryHarness {
             .build()
         val onyxCalls = CopyOnWriteArrayList<KosyncProtocol.ProgressPayload>()
         val onyxSink = object : OnyxLibrarySink {
-            override fun applyProgress(payload: KosyncProtocol.ProgressPayload, protectNewerLocal: Boolean): OnyxWriteResult {
+            override fun applyProgress(payload: KosyncProtocol.ProgressPayload, lastSyncedTimestamp: EpochSeconds?): OnyxWriteResult {
                 onyxCalls.add(payload)
                 return OnyxWriteResult.Unchanged("LiveTestBook", "/tmp/live-test")
             }
@@ -247,7 +248,7 @@ object LiveGrimmoryHarness {
         }
         val queueStore = InMemoryUpdateQueueStore()
         val statusRecorder = InMemorySyncStatusRecorder()
-        val baselineStore = InMemoryProgressBaselineStore()
+        val syncStateStore = InMemoryProgressSyncStateStore()
         val flushLock = ReentrantLock()
         try {
             OkHttpUpstreamForwarder(configProvider, hostTailnetEnsurer, client = wireInspectClient).use { forwarder ->
@@ -258,7 +259,7 @@ object LiveGrimmoryHarness {
                     queueStore = queueStore,
                     forwarder = forwarder,
                     retryScheduler = scheduler,
-                    baselineStore = baselineStore,
+                    syncStateStore = syncStateStore,
                     flushLock = flushLock
                 )
                 val proxy = LoopbackProxyServer(requestedPort = ListenPort.ephemeral(), requestHandler = { engine.handle(it) })
@@ -292,31 +293,33 @@ object LiveGrimmoryHarness {
                         val origDevice = orig.optString("device", "Grimmory")
                         val origDeviceId = orig.optString("device_id", "Grimmory")
 
-                        // Verify live regression guard: pushing 0% WITH metadata after pulling origPct is DROPPED locally!
-                        if (origPct > 0.0) {
-                            val zeroRegression = JSONObject()
+                        // Verify live timestamp guard: pushing an older timestamped PUT after pulling orig is DROPPED locally!
+                        val origTs = orig.optLong("timestamp", 0L)
+                        if (origTs > 60L) {
+                            val stalePut = JSONObject()
                                 .put("document", targetBookHash)
                                 .put("percentage", 0.0)
                                 .put("progress", "/body/DocFragment[1]/body/p[1]")
+                                .put("timestamp", origTs - 60L)
                                 .put("device", "ShouldBeDropped")
                                 .put("device_id", "drop-test")
                                 .put(
                                     KosyncMetadataContract.METADATA_FIELD,
                                     JSONObject()
-                                        .put("filename", "RegressionDrop.epub")
+                                        .put("filename", "StaleDrop.epub")
                                         .put("title", "Should Not Forward")
                                         .put("authors", "Drop Test")
                                 )
                                 .toString()
                             localClient.newCall(
                                 proxyReq("/syncs/progress")
-                                    .put(zeroRegression.toRequestBody("application/json".toMediaType()))
+                                    .put(stalePut.toRequestBody("application/json".toMediaType()))
                                     .build()
                             ).execute().use { resp ->
-                                check(resp.code == 200 && resp.header("X-Boox-KOSync-Dropped") == "regression")
-                                println("[LOCAL_PROXY] 0% regression PUT (with metadata) cleanly dropped (header=regression, lastError='${statusRecorder.getStatus().lastError}')")
+                                check(resp.code == 200 && resp.header("X-Boox-KOSync-Dropped") == "stale")
+                                println("[LOCAL_PROXY] Stale timestamped PUT cleanly dropped (header=stale, lastError='${statusRecorder.getStatus().lastError}')")
                             }
-                            check(capturedUpstreamPuts.isEmpty()) { "Dropped regression must never reach upstream" }
+                            check(capturedUpstreamPuts.isEmpty()) { "Dropped stale PUT must never reach upstream" }
                         }
 
                         val (beforeCode, beforeBody) = nativeGet("/api/v1/books/$pickedBookId")
@@ -428,7 +431,8 @@ object LiveGrimmoryHarness {
                                 statusRecorder = statusRecorder,
                                 queueStore = queueStore,
                                 forwarder = forwarder,
-                                baselineStore = baselineStore,
+                                syncStateStore = syncStateStore,
+                                onyxSink = onyxSink,
                                 clock = { EpochMillis.now() },
                                 flushLock = flushLock
                             ).flushAll(skipIfBusy = false)

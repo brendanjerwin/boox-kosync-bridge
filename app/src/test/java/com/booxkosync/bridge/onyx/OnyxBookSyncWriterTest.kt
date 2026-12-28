@@ -74,6 +74,7 @@ class OnyxBookSyncWriterTest {
     val tempFolder = TemporaryFolder()
 
     private fun pct(v: Double): ProgressFraction = requireNotNull(ProgressFraction.of(v))
+    private fun ts(sec: Long): EpochSeconds = requireNotNull(EpochSeconds.ofPositive(sec))
 
     private fun bookRecord(
         file: File,
@@ -113,7 +114,7 @@ class OnyxBookSyncWriterTest {
         val cache = InMemoryBookHashCache()
         val writer = OnyxBookSyncWriter(repo, cache, hasStorageAccess = { true }, clock = { EpochMillis(5000L) })
 
-        val result = writer.applyProgress(payload(docHash, pct(0.895)), protectNewerLocal = false)
+        val result = writer.applyProgress(payload(docHash, pct(0.895)), lastSyncedTimestamp = null)
         assertTrue(result is OnyxWriteResult.Updated)
         val updated = result as OnyxWriteResult.Updated
         assertEquals("Dune", updated.bookTitle)
@@ -122,9 +123,9 @@ class OnyxBookSyncWriterTest {
         assertNotNull(cache.getByPath(file.absolutePath))
         assertEquals(docHash, cache.getByPath(file.absolutePath)!!.binaryMd5)
 
-        // Second identical sync hits cache fast-path and returns Unchanged (within 1000ms tolerance)
+        // Second identical sync hits cache fast-path and returns Unchanged (within tolerance)
         repo.queryUnavailableReason = "should not scan full library on cache hit"
-        val unchanged = writer.applyProgress(payload(docHash, pct(0.895)), protectNewerLocal = false)
+        val unchanged = writer.applyProgress(payload(docHash, pct(0.895)), lastSyncedTimestamp = ts(1700000000L))
         assertTrue(unchanged is OnyxWriteResult.Unchanged)
     }
 
@@ -137,12 +138,12 @@ class OnyxBookSyncWriterTest {
         var granted = true
         val writer = OnyxBookSyncWriter(repo, cache, hasStorageAccess = { granted }, clock = { EpochMillis(5000L) })
 
-        assertTrue(writer.applyProgress(payload(docHash, pct(0.20)), protectNewerLocal = false) is OnyxWriteResult.Updated)
+        assertTrue(writer.applyProgress(payload(docHash, pct(0.20)), lastSyncedTimestamp = null) is OnyxWriteResult.Updated)
         assertEquals(docHash, cache.getByPath(file.absolutePath)!!.binaryMd5)
 
         // Storage permission temporarily revoked -> cached binaryMd5 must NOT be overwritten with null
         granted = false
-        val second = writer.applyProgress(payload(docHash, pct(0.50)), protectNewerLocal = false)
+        val second = writer.applyProgress(payload(docHash, pct(0.50)), lastSyncedTimestamp = null)
         assertTrue(second is OnyxWriteResult.Updated)
         assertEquals("Foundation.epub", (second as OnyxWriteResult.Updated).bookTitle)
         assertEquals(docHash, cache.getByPath(file.absolutePath)!!.binaryMd5)
@@ -156,53 +157,74 @@ class OnyxBookSyncWriterTest {
         val cache = InMemoryBookHashCache()
         val writer = OnyxBookSyncWriter(repo, cache, hasStorageAccess = { true }, clock = { EpochMillis(5000L) })
 
-        assertTrue(writer.applyProgress(payload(oldHash, pct(0.30)), protectNewerLocal = false) is OnyxWriteResult.Updated)
+        assertTrue(writer.applyProgress(payload(oldHash, pct(0.30)), lastSyncedTimestamp = null) is OnyxWriteResult.Updated)
 
         // Modify file so size & hash change -> oldHash no longer matches
         file.writeBytes("version 2 with significantly longer content!".toByteArray())
         val newHash = PartialMd5Hasher.computePartialMd5(file)
-        val missResult = writer.applyProgress(payload(oldHash, pct(0.40)), protectNewerLocal = false)
+        val missResult = writer.applyProgress(payload(oldHash, pct(0.40)), lastSyncedTimestamp = null)
         assertTrue(missResult is OnyxWriteResult.NotFoundInOnyx)
         assertEquals(newHash, cache.getByPath(file.absolutePath)!!.binaryMd5)
 
         // Delete file -> cache entry removed cleanly
         file.delete()
-        val deletedMiss = writer.applyProgress(payload(newHash, pct(0.50)), protectNewerLocal = false)
+        val deletedMiss = writer.applyProgress(payload(newHash, pct(0.50)), lastSyncedTimestamp = null)
         assertTrue(deletedMiss is OnyxWriteResult.NotFoundInOnyx)
         assertNull(cache.getByPath(file.absolutePath))
     }
 
     @Test
-    fun protectNewerLocalSkipsStaleGetAndTimestampLessGetNeverFabricatesLastAccess() {
+    fun comparesKosyncTimestampsNotFileOpenLastAccessAndRejectsMissingTimestamp() {
         val file = tempFolder.newFile("Neuromancer.epub").apply { writeBytes("cyberpunk".toByteArray()) }
         val docHash = PartialMd5Hasher.computePartialMd5(file)
         val repo = FakeOnyxMetadataRepository().apply {
             books[file.absolutePath] = bookRecord(
                 file,
                 name = "Neuromancer",
-                progress = "40/100",
+                progress = "92/100",
                 status = OnyxReadingStatus.READING,
-                lastAccess = EpochMillis(2000_000L)
+                // File-open lastAccess is NEWER than remote KOSync ts (user just tapped the book!)
+                lastAccess = EpochMillis(3000_000L)
             )
         }
         val cache = InMemoryBookHashCache()
         val writer = OnyxBookSyncWriter(repo, cache, hasStorageAccess = { true }, clock = { EpochMillis(9999_000L) })
 
-        // Remote GET older than local lastAccess -> SkippedLocalNewer
+        // 1. Remote GET at 100% (ts=2000) > lastSyncedTimestamp (1000) MUST update Onyx to FINISHED
+        //    even though Boox file-open lastAccess is 3000!
+        val updated = writer.applyProgress(
+            payload(docHash, pct(1.0), ts = ts(2000L)),
+            lastSyncedTimestamp = ts(1000L)
+        )
+        assertTrue(updated is OnyxWriteResult.Updated)
+        assertEquals(OnyxReadingStatus.FINISHED, repo.books[file.absolutePath]!!.readingStatus)
+        assertEquals("1/1", repo.books[file.absolutePath]!!.progress)
+        assertEquals(EpochMillis(2000_000L), repo.recordedUpdates.last().second.lastAccess)
+
+        // 2. Older KOSync record (ts=1500 < lastSyncedTimestamp=2000) -> SkippedLocalNewer
         val skipped = writer.applyProgress(
-            payload(docHash, pct(0.50), ts = EpochSeconds.ofPositive(1000L)),
-            protectNewerLocal = true
+            payload(docHash, pct(0.92), ts = ts(1500L)),
+            lastSyncedTimestamp = ts(2000L)
         )
         assertTrue(skipped is OnyxWriteResult.SkippedLocalNewer)
-        assertEquals(0, repo.recordedUpdates.size)
+        assertEquals(1, repo.recordedUpdates.size)
 
-        // Remote GET without timestamp -> writes progress with lastAccess = null (never fabricated clock())
+        // 3. Newer re-read at lower percentage (15% @ ts=4000 > 2000) -> updates Onyx cleanly!
+        val reread = writer.applyProgress(
+            payload(docHash, pct(0.15), ts = ts(4000L)),
+            lastSyncedTimestamp = ts(2000L)
+        )
+        assertTrue(reread is OnyxWriteResult.Updated)
+        assertEquals("15/100", repo.books[file.absolutePath]!!.progress)
+        assertEquals(OnyxReadingStatus.READING, repo.books[file.absolutePath]!!.readingStatus)
+
+        // 4. Record without timestamp -> explicitly Ignored (never fabricates clock()!)
         val noTs = writer.applyProgress(
             payload(docHash, pct(0.60), ts = null),
-            protectNewerLocal = true
+            lastSyncedTimestamp = ts(2000L)
         )
-        assertTrue(noTs is OnyxWriteResult.Updated)
-        assertNull("GET without timestamp must not fabricate lastAccess", repo.recordedUpdates.last().second.lastAccess)
+        assertTrue(noTs is OnyxWriteResult.Ignored)
+        assertEquals(2, repo.recordedUpdates.size)
     }
 
     @Test
@@ -214,31 +236,31 @@ class OnyxBookSyncWriterTest {
 
         // Even without storage permission, filename-mode hash matches!
         val noPermWriter = OnyxBookSyncWriter(repo, cache, hasStorageAccess = { false }, clock = { EpochMillis(5000L) })
-        val fnRes = noPermWriter.applyProgress(payload(filenameHash, pct(0.996)), protectNewerLocal = false)
+        val fnRes = noPermWriter.applyProgress(payload(filenameHash, pct(0.996)), lastSyncedTimestamp = null)
         assertTrue(fnRes is OnyxWriteResult.Updated)
         assertEquals(OnyxReadingStatus.FINISHED, (fnRes as OnyxWriteResult.Updated).readingStatus)
         assertEquals("1/1", fnRes.progressText)
 
         // Unmatched hash without storage permission -> PermissionMissing
         val unknown = BookHash.parse("00000000000000000000000000000000")!!
-        assertTrue(noPermWriter.applyProgress(payload(unknown, pct(0.10)), protectNewerLocal = false) is OnyxWriteResult.PermissionMissing)
+        assertTrue(noPermWriter.applyProgress(payload(unknown, pct(0.10)), lastSyncedTimestamp = null) is OnyxWriteResult.PermissionMissing)
 
         // Zero or null percentage -> Ignored
-        assertTrue(noPermWriter.applyProgress(payload(filenameHash, ProgressFraction.ZERO), protectNewerLocal = false) is OnyxWriteResult.Ignored)
-        assertTrue(noPermWriter.applyProgress(payload(filenameHash, null), protectNewerLocal = false) is OnyxWriteResult.Ignored)
+        assertTrue(noPermWriter.applyProgress(payload(filenameHash, ProgressFraction.ZERO), lastSyncedTimestamp = null) is OnyxWriteResult.Ignored)
+        assertTrue(noPermWriter.applyProgress(payload(filenameHash, null), lastSyncedTimestamp = null) is OnyxWriteResult.Ignored)
 
         // Provider unavailable on query
         repo.queryUnavailableReason = "provider dead"
         val freshWriter = OnyxBookSyncWriter(repo, InMemoryBookHashCache(), hasStorageAccess = { true })
-        assertTrue(freshWriter.applyProgress(payload(filenameHash, pct(0.25)), protectNewerLocal = false) is OnyxWriteResult.ProviderUnavailable)
+        assertTrue(freshWriter.applyProgress(payload(filenameHash, pct(0.25)), lastSyncedTimestamp = null) is OnyxWriteResult.ProviderUnavailable)
 
         // Update outcomes NotFound & Failed
         repo.queryUnavailableReason = null
         repo.updateOutcomeOverride = OnyxUpdateOutcome.NotFound
-        assertTrue(noPermWriter.applyProgress(payload(filenameHash, pct(0.45)), protectNewerLocal = false) is OnyxWriteResult.NotFoundInOnyx)
+        assertTrue(noPermWriter.applyProgress(payload(filenameHash, pct(0.45)), lastSyncedTimestamp = null) is OnyxWriteResult.NotFoundInOnyx)
 
         repo.updateOutcomeOverride = OnyxUpdateOutcome.Failed("binder crash")
-        val failed = noPermWriter.applyProgress(payload(filenameHash, pct(0.45)), protectNewerLocal = false)
+        val failed = noPermWriter.applyProgress(payload(filenameHash, pct(0.45)), lastSyncedTimestamp = null)
         assertTrue(failed is OnyxWriteResult.ProviderUnavailable)
         assertTrue((failed as OnyxWriteResult.ProviderUnavailable).reason.contains("binder crash"))
     }
@@ -265,13 +287,13 @@ class OnyxBookSyncWriterTest {
         )
 
         // First miss scans library once and populates cache for the 2 indexed books
-        assertTrue(writer.applyProgress(payload(unindexedHash, pct(0.25)), protectNewerLocal = false) is OnyxWriteResult.NotFoundInOnyx)
+        assertTrue(writer.applyProgress(payload(unindexedHash, pct(0.25)), lastSyncedTimestamp = null) is OnyxWriteResult.NotFoundInOnyx)
         assertEquals(1, repo.queryIndexedCount)
         assertEquals(2, cache.upsertCount)
 
         // Repeated syncs for same unindexed book within negative-cache TTL avoid Onyx IPC & disk scans completely
         nowMs += 60_000L
-        assertTrue(writer.applyProgress(payload(unindexedHash, pct(0.26)), protectNewerLocal = false) is OnyxWriteResult.NotFoundInOnyx)
+        assertTrue(writer.applyProgress(payload(unindexedHash, pct(0.26)), lastSyncedTimestamp = null) is OnyxWriteResult.NotFoundInOnyx)
         assertEquals(1, repo.queryIndexedCount)
         assertEquals(2, cache.upsertCount)
 
@@ -279,13 +301,13 @@ class OnyxBookSyncWriterTest {
         // and picks up a newly indexed book cleanly!
         nowMs += OnyxBookSyncWriter.UNINDEXED_RECHECK_INTERVAL_MS + 1L
         val otherUnindexed = BookHash.parse("11111111111111111111111111111111")!!
-        assertTrue(writer.applyProgress(payload(otherUnindexed, pct(0.30)), protectNewerLocal = false) is OnyxWriteResult.NotFoundInOnyx)
+        assertTrue(writer.applyProgress(payload(otherUnindexed, pct(0.30)), lastSyncedTimestamp = null) is OnyxWriteResult.NotFoundInOnyx)
         assertEquals(2, repo.queryIndexedCount)
         assertEquals("unchanged cached books must not be re-upserted", 2, cache.upsertCount)
 
         // Simulate user running Onyx Library -> Rescan so Unindexed.epub is now indexed
         repo.books[unindexedFile.absolutePath] = bookRecord(unindexedFile, name = "Unindexed")
-        val found = writer.applyProgress(payload(unindexedHash, pct(0.35)), protectNewerLocal = false)
+        val found = writer.applyProgress(payload(unindexedHash, pct(0.35)), lastSyncedTimestamp = null)
         assertTrue(found is OnyxWriteResult.Updated)
         assertEquals(3, repo.queryIndexedCount)
         assertEquals("only the newly indexed book should be upserted", 3, cache.upsertCount)
@@ -295,10 +317,10 @@ class OnyxBookSyncWriterTest {
         val permHash = PartialMd5Hasher.computePartialMd5(permBook)
         repo.books[permBook.absolutePath] = bookRecord(permBook, name = "PermLater")
         storageGranted = false
-        assertTrue(writer.applyProgress(payload(permHash, pct(0.15)), protectNewerLocal = false) is OnyxWriteResult.PermissionMissing)
+        assertTrue(writer.applyProgress(payload(permHash, pct(0.15)), lastSyncedTimestamp = null) is OnyxWriteResult.PermissionMissing)
         storageGranted = true
         nowMs += 1_000L // within TTL — must still succeed immediately!
-        assertTrue(writer.applyProgress(payload(permHash, pct(0.15)), protectNewerLocal = false) is OnyxWriteResult.Updated)
+        assertTrue(writer.applyProgress(payload(permHash, pct(0.15)), lastSyncedTimestamp = null) is OnyxWriteResult.Updated)
     }
 
     @Test
@@ -311,28 +333,28 @@ class OnyxBookSyncWriterTest {
 
         // Initial write at 42.1% -> "42/100"
         assertTrue(
-            writer.applyProgress(payload(docHash, pct(0.421), ts = EpochSeconds.ofPositive(1_700_000_000L)), protectNewerLocal = false)
+            writer.applyProgress(payload(docHash, pct(0.421), ts = ts(1_700_000_000L)), lastSyncedTimestamp = null)
                 is OnyxWriteResult.Updated
         )
         assertEquals(1, repo.recordedUpdates.size)
 
         // 3 minutes later, still 42.8% ("42/100") -> Unchanged (skips Onyx Binder IPC & widget broadcast)
         assertTrue(
-            writer.applyProgress(payload(docHash, pct(0.428), ts = EpochSeconds.ofPositive(1_700_000_180L)), protectNewerLocal = false)
+            writer.applyProgress(payload(docHash, pct(0.428), ts = ts(1_700_000_180L)), lastSyncedTimestamp = ts(1_700_000_000L))
                 is OnyxWriteResult.Unchanged
         )
         assertEquals(1, repo.recordedUpdates.size)
 
         // 1 minute later, percentage moves to 43.0% ("43/100") -> Updated immediately
         assertTrue(
-            writer.applyProgress(payload(docHash, pct(0.430), ts = EpochSeconds.ofPositive(1_700_000_240L)), protectNewerLocal = false)
+            writer.applyProgress(payload(docHash, pct(0.430), ts = ts(1_700_000_240L)), lastSyncedTimestamp = ts(1_700_000_180L))
                 is OnyxWriteResult.Updated
         )
         assertEquals(2, repo.recordedUpdates.size)
 
         // 11 minutes later (new reading session > 10 min tolerance), still 43.1% -> Updated to refresh lastAccess
         assertTrue(
-            writer.applyProgress(payload(docHash, pct(0.431), ts = EpochSeconds.ofPositive(1_700_000_900L)), protectNewerLocal = false)
+            writer.applyProgress(payload(docHash, pct(0.431), ts = ts(1_700_000_900L)), lastSyncedTimestamp = ts(1_700_000_240L))
                 is OnyxWriteResult.Updated
         )
         assertEquals(3, repo.recordedUpdates.size)

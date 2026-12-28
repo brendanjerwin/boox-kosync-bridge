@@ -12,7 +12,7 @@ val tagVersionName = System.getenv("GITHUB_REF_NAME")
     ?.takeIf { Regex("""^v\d+\.\d+\.\d+.*""").matches(it) }
     ?.removePrefix("v")
 
-val computedVersionName = tagVersionName ?: "0.1.7"
+val computedVersionName = tagVersionName ?: "0.1.8"
 val computedVersionCode = Regex("""^(\d+)\.(\d+)\.(\d+)""")
     .find(computedVersionName)
     ?.let { m ->

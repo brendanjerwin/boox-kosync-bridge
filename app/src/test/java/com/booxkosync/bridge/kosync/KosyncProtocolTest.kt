@@ -6,6 +6,7 @@ import com.booxkosync.bridge.domain.DeviceId
 import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.OnyxReadingStatus
+import com.booxkosync.bridge.domain.ParsedTimestamp
 import com.booxkosync.bridge.domain.ProgressFraction
 import com.booxkosync.bridge.domain.WireBookHash
 import org.json.JSONObject
@@ -72,9 +73,26 @@ class KosyncProtocolTest {
         assertEquals(ProgressFraction.ZERO, explicitZero.percentage)
         assertFalse(explicitZero.percentage!!.isPositive)
 
-        // Zero or negative timestamp must be null, never 0L
+        // Zero, negative, null, or non-numeric timestamp must be ParsedTimestamp.Invalid (never 0L or Absent)
         val zeroTs = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0.5,"timestamp":0}""")!!
         assertNull(zeroTs.timestamp)
+        assertTrue(zeroTs.parsedTimestamp is ParsedTimestamp.Invalid)
+
+        val nullTs = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0.5,"timestamp":null}""")!!
+        assertNull(nullTs.timestamp)
+        assertTrue(nullTs.parsedTimestamp is ParsedTimestamp.Invalid)
+
+        val badTs = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0.5,"timestamp":"not-epoch"}""")!!
+        assertNull(badTs.timestamp)
+        assertTrue(badTs.parsedTimestamp is ParsedTimestamp.Invalid)
+
+        val absentTs = KosyncProtocol.parseProgressPayload("""{"document":"abc123","percentage":0.5}""")!!
+        assertNull(absentTs.timestamp)
+        assertEquals(ParsedTimestamp.Absent, absentTs.parsedTimestamp)
+
+        assertEquals(EpochSeconds.ofPositive(1700000000L), KosyncProtocol.extractResponseTimestamp("""{"document":"abc","timestamp":1700000000}"""))
+        assertNull(KosyncProtocol.extractResponseTimestamp("""{"status":"progress updated"}"""))
+        assertNull(KosyncProtocol.extractResponseTimestamp("not-json"))
     }
 
     @Test
@@ -182,19 +200,19 @@ class KosyncProtocolTest {
 
         val enriched = KosyncProtocol.enrichQueuedPayloadForGet(
             """{"document":"abc","percentage":0.4}""",
-            EpochMillis(1700000000_000L)
+            EpochSeconds.ofPositive(1700000000L)!!
         )
         assertEquals(1700000000L, JSONObject(enriched).getLong("timestamp"))
 
         // Existing timestamp is preserved, not overwritten
         val preserved = KosyncProtocol.enrichQueuedPayloadForGet(
             """{"document":"abc","percentage":0.4,"timestamp":12345}""",
-            EpochMillis(1700000000_000L)
+            EpochSeconds.ofPositive(1700000000L)!!
         )
         assertEquals(12345L, JSONObject(preserved).getLong("timestamp"))
 
         // Malformed body returned unchanged without throwing
-        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochMillis(1_000L)))
+        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochSeconds.ofPositive(1L)!!))
 
         val ack = KosyncProtocol.formatPutAck(BookHash.parse("abc")!!, EpochSeconds.ofPositive(99L)!!)
         assertEquals("abc", JSONObject(ack).getString("document"))
@@ -308,7 +326,7 @@ class KosyncProtocolTest {
         //    without re-serializing ANY existing bytes (preserving key order,
         //    unescaped '/', trailing decimal zero '0.50', UTF-8, metadata, and unknown fields).
         val noTs = """{"document":"59d481d168cca6267322f150c5f6a2a3","progress":"/body/p[12]/text().0","percentage":0.50,"device":"Boox","device_id":"d1","metadata":{"filename":"Café/村上春樹.epub","title":"Kafka on the Shore","authors":"Haruki Murakami"},"unknown_obj":{"k":"a/b/c","nums":[1,2.50,null],"ok":true},"unknown_scalar":"v1"}"""
-        val enriched = KosyncProtocol.enrichQueuedPayloadForGet(noTs, EpochMillis(1_790_005_000_000L))
+        val enriched = KosyncProtocol.enrichQueuedPayloadForGet(noTs, EpochSeconds.ofPositive(1_790_005_000L)!!)
         assertEquals(
             noTs.removeSuffix("}") + ""","timestamp":1790005000}""",
             enriched
@@ -323,19 +341,19 @@ class KosyncProtocolTest {
 
         // 2. PUT that already carries a non-null timestamp: returned 100% verbatim (zero re-serialization).
         val withTs = """{"z_custom":"keep-order","timestamp":1700000123,"document":"abc","progress":"/body/p[1]","percentage":0.50,"metadata":{"title":"Dune"}}"""
-        assertEquals(withTs, KosyncProtocol.enrichQueuedPayloadForGet(withTs, EpochMillis(1_790_005_000_000L)))
+        assertEquals(withTs, KosyncProtocol.enrichQueuedPayloadForGet(withTs, EpochSeconds.ofPositive(1_790_005_000L)!!))
 
         // 3. PUT with explicit "timestamp": null replaces timestamp in-place without duplicate keys,
         //    still retaining metadata and all unknown fields.
         val nullTs = """{"document":"abc","percentage":0.5,"timestamp":null,"metadata":{"filename":"Dune.epub"},"extra":[1,2]}"""
-        val enrichedNullTs = KosyncProtocol.enrichQueuedPayloadForGet(nullTs, EpochMillis(1_790_005_000_000L))
+        val enrichedNullTs = KosyncProtocol.enrichQueuedPayloadForGet(nullTs, EpochSeconds.ofPositive(1_790_005_000L)!!)
         val parsedNullTs = JSONObject(enrichedNullTs)
         assertEquals(1_790_005_000L, parsedNullTs.getLong("timestamp"))
         assertEquals("Dune.epub", parsedNullTs.getJSONObject("metadata").getString("filename"))
         assertEquals(2, parsedNullTs.getJSONArray("extra").length())
 
         // 4. Empty JSON object and invalid JSON handled cleanly.
-        assertEquals("""{"timestamp":1790005000}""", KosyncProtocol.enrichQueuedPayloadForGet("{}", EpochMillis(1_790_005_000_000L)))
-        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochMillis(1_790_005_000_000L)))
+        assertEquals("""{"timestamp":1790005000}""", KosyncProtocol.enrichQueuedPayloadForGet("{}", EpochSeconds.ofPositive(1_790_005_000L)!!))
+        assertEquals("not-json", KosyncProtocol.enrichQueuedPayloadForGet("not-json", EpochSeconds.ofPositive(1_790_005_000L)!!))
     }
 }

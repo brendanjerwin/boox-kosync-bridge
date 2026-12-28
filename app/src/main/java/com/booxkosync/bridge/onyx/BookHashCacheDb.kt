@@ -12,7 +12,10 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.booxkosync.bridge.domain.BookHash
 import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.OnyxReadingStatus
+import com.booxkosync.bridge.domain.OnyxSyncDecision
+import com.booxkosync.bridge.domain.ProgressConflictResolver
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.KosyncProtocol
 import java.io.File
@@ -36,7 +39,7 @@ sealed class OnyxWriteResult {
 interface OnyxLibrarySink {
     fun applyProgress(
         payload: KosyncProtocol.ProgressPayload,
-        protectNewerLocal: Boolean
+        lastSyncedTimestamp: EpochSeconds?
     ): OnyxWriteResult
 }
 
@@ -202,14 +205,25 @@ class OnyxBookSyncWriter(
     @Synchronized
     override fun applyProgress(
         payload: KosyncProtocol.ProgressPayload,
-        protectNewerLocal: Boolean
+        lastSyncedTimestamp: EpochSeconds?
     ): OnyxWriteResult {
         val now = clock()
-        // For live local PUTs (protectNewerLocal == false), the event time is now if the
-        // client omitted timestamp. For remote GETs (protectNewerLocal == true), never
-        // fabricate a wall-clock timestamp if upstream omitted timestamp.
-        val effectiveLastAccess: EpochMillis? = payload.timestamp?.toMillis()
-            ?: if (!protectNewerLocal) now else null
+        // Strictly delegate freshness and timestamp presence checks to the pure
+        // domain resolver (comparing KOSync timestamps ONLY — never Boox file-open
+        // `lastAccess` and never fabricating `now` when a record lacks a timestamp).
+        val snapshot = payload.toSnapshot(rawBody = "")
+        when (val syncDecision = ProgressConflictResolver.resolveOnyxUpdate(snapshot, lastSyncedTimestamp)) {
+            is OnyxSyncDecision.MissingTimestamp ->
+                return OnyxWriteResult.Ignored(syncDecision.detail)
+            is OnyxSyncDecision.SkipOlderThanSynced ->
+                return OnyxWriteResult.SkippedLocalNewer(
+                    bookTitle = payload.document.shortLabel(),
+                    path = ""
+                )
+            is OnyxSyncDecision.Apply -> Unit
+        }
+
+        val effectiveLastAccess = requireNotNull(payload.timestamp).toMillis()
         val mapping = KosyncProtocol.mapPercentageToOnyx(
             percentage = payload.percentage,
             lastAccess = effectiveLastAccess
@@ -227,7 +241,7 @@ class OnyxBookSyncWriter(
                     val existing = metadataStore.queryBookByPath(validated.path)
                     if (existing != null) {
                         unindexedMisses.remove(docHash)
-                        return writeIfNeeded(existing, mapping, payload, protectNewerLocal)
+                        return writeIfNeeded(existing, mapping, payload)
                     }
                 }
             } else {
@@ -328,7 +342,7 @@ class OnyxBookSyncWriter(
         }
 
         unindexedMisses.remove(docHash)
-        return writeIfNeeded(target, mapping, payload, protectNewerLocal)
+        return writeIfNeeded(target, mapping, payload)
     }
 
     private fun recordUnindexedMiss(docHash: BookHash, now: EpochMillis) {
@@ -376,18 +390,9 @@ class OnyxBookSyncWriter(
     private fun writeIfNeeded(
         book: OnyxBookRecord,
         mapping: KosyncProtocol.OnyxProgressMapping,
-        payload: KosyncProtocol.ProgressPayload,
-        protectNewerLocal: Boolean
+        payload: KosyncProtocol.ProgressPayload
     ): OnyxWriteResult {
         val title = book.name?.takeIf { it.isNotBlank() } ?: File(book.nativeAbsolutePath).name
-
-        if (protectNewerLocal &&
-            book.lastAccess != null &&
-            payload.timestamp != null &&
-            book.lastAccess > payload.timestamp.toMillis()
-        ) {
-            return OnyxWriteResult.SkippedLocalNewer(title, book.nativeAbsolutePath)
-        }
 
         val sameStatus = book.readingStatus == mapping.readingStatus
         val sameProgress = book.progress == mapping.progressText

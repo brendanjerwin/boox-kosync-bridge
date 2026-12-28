@@ -4,7 +4,15 @@ import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.data.SyncStatusRecorder
 import com.booxkosync.bridge.domain.BookHash
 import com.booxkosync.bridge.domain.EpochMillis
+import com.booxkosync.bridge.domain.EpochSeconds
+import com.booxkosync.bridge.domain.IncomingTimestampResolution
+import com.booxkosync.bridge.domain.LocalProgressFingerprint
+import com.booxkosync.bridge.domain.ProgressConflictResolver
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ProgressSnapshot
+import com.booxkosync.bridge.domain.ProgressSyncStateStore
+import com.booxkosync.bridge.domain.PullMergeDecision
+import com.booxkosync.bridge.domain.PushConflictDecision
 import com.booxkosync.bridge.domain.WireBookHash
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.KosyncProtocol
@@ -14,7 +22,6 @@ import com.booxkosync.bridge.kosync.UpstreamRequest
 import com.booxkosync.bridge.onyx.OnyxLibrarySink
 import com.booxkosync.bridge.onyx.OnyxWriteResult
 import com.booxkosync.bridge.queue.FlushOutcome
-import com.booxkosync.bridge.queue.ProgressBaselineStore
 import com.booxkosync.bridge.queue.RetryScheduler
 import com.booxkosync.bridge.queue.UpdateQueueStore
 import com.booxkosync.bridge.queue.UpstreamQueueFlusher
@@ -28,29 +35,26 @@ import java.util.concurrent.locks.ReentrantLock
  * - `GET /users/auth` — answered locally with success for ANY credentials.
  * - `POST /users/create` — answered locally with 201 for ANY credentials.
  * - `GET /healthcheck` — answered locally with `{"state":"OK"}`.
- * - `PUT /syncs/progress` — enforces the per-document forward-only baseline
- *   (dropping any regression below the persisted baseline without forwarding,
- *   queueing, or writing Onyx, while acking safely so the reader does not
- *   error-loop); for non-regressing updates, writes Onyx library DB + forwards
- *   upstream using canonical generated path & bridge-configured credentials
- *   (advancing the persisted baseline on 2xx); queues on offline/429/5xx/401/403.
+ * - `PUT /syncs/progress` — enforces newest-timestamp-wins conflict resolution
+ *   via pure domain [ProgressConflictResolver] (never attaching fresh timestamps
+ *   to stale or re-sent local progress, never using percentage comparisons, and
+ *   treating missing/invalid timestamps as explicit errors); writes Onyx library
+ *   DB + forwards upstream using canonical generated path & bridge-configured
+ *   credentials; queues with original event timestamp on offline/429/5xx/401/403.
  * - `GET /syncs/progress/{bookHash}` — forwards upstream using canonical
- *   generated path & bridge-configured credentials, advances persisted baseline
- *   and updates Onyx on 200; falls back to queued copy (never below baseline)
- *   or local 502 on offline/401/403/unconfigured.
- * - Everything else (including `DELETE /users/me`, `PUT /users/password`,
- *   discovery probes, or path traversal) is refused locally with 404 and
- *   never reaches the upstream server.
+ *   generated path & bridge-configured credentials, merges upstream vs any
+ *   locally queued update strictly by newest timestamp via
+ *   [ProgressConflictResolver.resolvePull] (purging stale queued rows when
+ *   remote wins, serving newer local queued rows with original timestamp intact,
+ *   and updating Onyx by KOSync timestamp rather than file-open `lastAccess`).
+ * - Everything else is refused locally with 404 and never reaches upstream.
  *
  * SECURITY MODEL — read before "fixing" the accept-any behaviour:
  * The listener binds 127.0.0.1 only (see LoopbackProxyServer) on a
  * single-user device. Local KOSync clients (Kobalt, KOReader) may present
  * ANY username/password: the proxy never validates presented credentials,
- * never forwards them upstream (the typed [UpstreamRequest] and
- * [UpstreamForwarder] interface make passing presented credentials a compile
- * error), and never leaks configured upstream credentials back to local
- * callers. Do not widen the bind address — loopback-only is what makes
- * accept-any safe.
+ * never forwards them upstream, and never leaks configured upstream credentials
+ * back to local callers. Do not widen the bind address.
  */
 class KosyncProxyEngine(
     private val configProvider: BridgeConfigProvider,
@@ -59,7 +63,7 @@ class KosyncProxyEngine(
     private val queueStore: UpdateQueueStore,
     private val forwarder: UpstreamForwarder,
     private val retryScheduler: RetryScheduler,
-    private val baselineStore: ProgressBaselineStore,
+    private val syncStateStore: ProgressSyncStateStore,
     private val onQueueChanged: (Int) -> Unit = {},
     private val clock: () -> EpochMillis = { EpochMillis.now() },
     private val flushLock: ReentrantLock = UpstreamQueueFlusher.SHARED_FLUSH_LOCK
@@ -97,11 +101,6 @@ class KosyncProxyEngine(
         }
     }
 
-    /**
-     * GET /users/auth — answered locally with success for ANY presented
-     * credentials. Nothing is validated, nothing is sent upstream, and
-     * configured upstream credentials are never accessed or echoed.
-     */
     private fun handleLocalAuth(request: LocalHttpRequest): LocalHttpResponse {
         val presentedUser = request.header(KosyncProtocol.HEADER_AUTH_USER)
         return LocalHttpResponse.json(
@@ -110,11 +109,6 @@ class KosyncProxyEngine(
         )
     }
 
-    /**
-     * POST /users/create — answered locally with 201 for the same accept-any
-     * reason. Nothing is created, nothing is sent upstream, and configured
-     * credentials are never accessed.
-     */
     private fun handleLocalCreate(request: LocalHttpRequest): LocalHttpResponse {
         val bodyUser = try {
             val obj = JSONObject(request.body.toString(Charsets.UTF_8))
@@ -132,39 +126,140 @@ class KosyncProxyEngine(
 
     private fun handlePutProgress(request: LocalHttpRequest): LocalHttpResponse {
         val now = clock()
+        val nowSeconds = EpochSeconds.ofPositive(now.toSeconds().value)
         val bodyText = request.body.toString(Charsets.UTF_8)
         val payload = KosyncProtocol.parseProgressPayload(bodyText)
-
-        // Forward-only regression guard (see REVIEW.md F-00):
-        // Never allow a PUT whose percentage is below the persisted per-document
-        // baseline (most recent pulled or forwarded progress) to cross the proxy.
-        // Drop it, record visibly with both percentages, and return a contract-safe
-        // 200 {"document":...,"timestamp":...} ack so the reader never error-loops.
-        if (payload != null && payload.percentage != null) {
-            val baseline = baselineStore.getBaseline(payload.document)
-            if (baseline != null && payload.percentage < baseline) {
-                val err = "Dropped progress regression (${payload.document.shortLabel()}): " +
-                    "${payload.percentage.toPercentLabel()} < baseline ${baseline.toPercentLabel()}"
-                statusRecorder.recordError(err, queueStore.count())
-                return LocalHttpResponse.json(
-                    statusCode = 200,
-                    jsonBody = KosyncProtocol.formatPutAck(payload.document, now.toSeconds()),
-                    extraHeaders = listOf("X-Boox-KOSync-Dropped" to "regression")
-                )
-            }
-        }
-
-        // 1. Write progress locally to Onyx Books Library immediately (works even offline).
-        val onyxResult = if (payload != null) {
-            onyxSink.applyProgress(payload, protectNewerLocal = false)
-        } else {
-            OnyxWriteResult.Ignored("No parseable progress payload")
-        }
 
         val config = configProvider.getConfig()
         val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
         val contentType = request.header("Content-Type")
         val docHash = payload?.document
+
+        val existingState = docHash?.let { syncStateStore.getState(it) }
+        val resolvedTimestamp: IncomingTimestampResolution.Resolved? = if (payload != null) {
+            when (
+                val tsResolution = ProgressConflictResolver.resolveIncomingPutTimestamp(
+                    document = payload.document,
+                    parsedTimestamp = payload.parsedTimestamp,
+                    progress = payload.progress,
+                    percentage = payload.percentage,
+                    lastLocal = existingState?.lastLocal,
+                    liveReceiveTime = nowSeconds
+                )
+            ) {
+                is IncomingTimestampResolution.MissingOrInvalid -> {
+                    statusRecorder.recordError(tsResolution.detail, queueStore.count())
+                    return LocalHttpResponse.json(400, KosyncProtocol.jsonMessage(tsResolution.detail))
+                }
+                is IncomingTimestampResolution.Resolved -> tsResolution
+            }
+        } else {
+            null
+        }
+
+        val candidateTs = resolvedTimestamp?.timestamp
+        val candidateSnapshot = if (payload != null) {
+            payload.toSnapshot(rawBody = bodyText, timestampOverride = candidateTs)
+        } else {
+            null
+        }
+
+        // 1. Check against persisted remote state using pure domain newest-timestamp-wins.
+        if (candidateSnapshot != null && existingState?.lastRemote != null) {
+            when (val localCheck = ProgressConflictResolver.resolvePush(candidateSnapshot, existingState.lastRemote)) {
+                is PushConflictDecision.MissingTimestamp -> {
+                    statusRecorder.recordError(localCheck.detail, queueStore.count())
+                    return LocalHttpResponse.json(400, KosyncProtocol.jsonMessage(localCheck.detail))
+                }
+                is PushConflictDecision.KeepRemote -> {
+                    return rejectStalePut(localCheck.remote, candidateSnapshot, null)
+                }
+                is PushConflictDecision.PushLocal -> Unit
+            }
+        }
+
+        // 2. For pre-timestamped or re-sent local state, verify upstream's current record
+        //    BEFORE pushing so an unseen newer server record (e.g., book finished elsewhere)
+        //    can NEVER be clobbered by stale local data stamped with server `now`.
+        var preflightUnreachableError: String? = null
+        if (candidateSnapshot != null &&
+            resolvedTimestamp?.isOriginalOrReplayed == true &&
+            config.hasUpstreamUrl
+        ) {
+            val wireDoc = WireBookHash.parse(candidateSnapshot.document.value)
+            if (wireDoc != null) {
+                val preflightOutcome = forwarder.forward(
+                    UpstreamRequest(
+                        method = "GET",
+                        pathAndQuery = KosyncProtocol.buildGetProgressPath(wireDoc),
+                        accept = accept,
+                        body = null
+                    )
+                )
+                when (preflightOutcome) {
+                    is UpstreamOutcome.HttpResponse -> when {
+                        preflightOutcome.statusCode == 200 -> {
+                            val remoteBody = preflightOutcome.body.toString(Charsets.UTF_8)
+                            val remotePayload = KosyncProtocol.parseProgressPayload(
+                                remoteBody,
+                                fallbackDocument = candidateSnapshot.document
+                            )
+                            val remoteSnap = remotePayload?.toSnapshot(remoteBody)
+                            when (val decision = ProgressConflictResolver.resolvePush(candidateSnapshot, remoteSnap)) {
+                                is PushConflictDecision.MissingTimestamp -> {
+                                    statusRecorder.recordError(decision.detail, queueStore.count())
+                                    return LocalHttpResponse.json(502, KosyncProtocol.jsonMessage(decision.detail))
+                                }
+                                is PushConflictDecision.KeepRemote -> {
+                                    return rejectStalePut(decision.remote, candidateSnapshot, remotePayload)
+                                }
+                                is PushConflictDecision.PushLocal -> Unit
+                            }
+                        }
+                        preflightOutcome.statusCode == 404 -> Unit
+                        KosyncProtocol.isRetryableUpstreamStatus(preflightOutcome.statusCode) -> {
+                            preflightUnreachableError =
+                                "Upstream HTTP ${preflightOutcome.statusCode} checking remote state — queued for backoff retry"
+                        }
+                        KosyncProtocol.isAuthRejectedStatus(preflightOutcome.statusCode) -> {
+                            preflightUnreachableError =
+                                "Upstream HTTP ${preflightOutcome.statusCode} with the bridge's configured " +
+                                    "credentials — progress queued locally; check the upstream " +
+                                    "username / KOReader-sync password in Bridge settings"
+                        }
+                        else -> {
+                            val err = "Upstream HTTP ${preflightOutcome.statusCode} checking remote state before PUT"
+                            statusRecorder.recordError(err, queueStore.count())
+                            return LocalHttpResponse.fromUpstream(preflightOutcome)
+                        }
+                    }
+
+                    is UpstreamOutcome.NetworkError -> {
+                        preflightUnreachableError =
+                            "Upstream unreachable (${preflightOutcome.message}) — queued for retry"
+                    }
+                }
+            }
+        }
+
+        // 3. Apply progress locally to Onyx Books Library (comparing KOSync timestamps ONLY)
+        //    and persist local fingerprint with its original timestamp.
+        val priorSyncedTs = existingState?.latestSyncedTimestamp
+        val onyxResult = if (payload != null && candidateTs != null) {
+            val resolvedPayload = payload.copy(timestamp = candidateTs)
+            syncStateStore.recordLocal(
+                payload.document,
+                LocalProgressFingerprint(
+                    progress = payload.progress,
+                    percentage = payload.percentage,
+                    timestamp = candidateTs
+                )
+            )
+            onyxSink.applyProgress(resolvedPayload, lastSyncedTimestamp = priorSyncedTs)
+        } else {
+            OnyxWriteResult.Ignored("No parseable progress payload")
+        }
+
         val pctLabel = KosyncProtocol.formatPercentLabel(payload?.percentage)
         val bookLabel = formatBookLabel(onyxResult, docHash)
         val onyxNote = formatOnyxNote(onyxResult)
@@ -176,18 +271,23 @@ class KosyncProxyEngine(
                 acceptHeader = accept,
                 contentType = contentType,
                 percentage = payload?.percentage,
+                eventTimestamp = candidateTs,
                 now = now,
                 summary = "$pctLabel • $bookLabel (Queued; $onyxNote)",
                 error = error
             )
         }
 
-        // 2. If upstream URL is not yet configured, queue durably so progress is never dropped.
+        if (preflightUnreachableError != null) {
+            return queuePut(preflightUnreachableError)
+        }
+
+        // 4. If upstream URL is not yet configured, queue durably preserving original timestamp.
         if (!config.hasUpstreamUrl) {
             return queuePut("Upstream URL not configured — queued locally")
         }
 
-        // 3. Forward directly to upstream on this reader-triggered wake, using
+        // 5. Forward directly to upstream on this reader-triggered wake, using
         //    ONLY the canonical generated PUT path. Upstream credentials are
         //    applied exclusively inside the transport from BridgeConfigProvider.
         val outcome = forwarder.forward(
@@ -204,11 +304,21 @@ class KosyncProxyEngine(
             is UpstreamOutcome.HttpResponse -> {
                 when {
                     outcome.statusCode in 200..299 -> {
-                        // Advance persisted per-document forward-only baseline on successful PUT.
-                        if (payload?.percentage != null) {
-                            baselineStore.recordForwardProgress(payload.document, payload.percentage, now)
+                        if (payload != null && candidateTs != null) {
+                            val serverTs = KosyncProtocol.extractResponseTimestamp(
+                                outcome.body.toString(Charsets.UTF_8)
+                            ) ?: candidateTs
+                            syncStateStore.recordRemote(
+                                ProgressSnapshot(
+                                    document = payload.document,
+                                    progress = payload.progress,
+                                    percentage = payload.percentage,
+                                    timestamp = serverTs,
+                                    rawBody = bodyText
+                                )
+                            )
                         }
-                        // Drop any stale queued entry for this same document before draining others.
+                        // Drop any older queued entry for this same document before draining others.
                         if (docHash != null) {
                             queueStore.removeByDocument(docHash)
                         }
@@ -217,15 +327,18 @@ class KosyncProxyEngine(
                         var piggybackError: String? = null
                         var remaining = queueStore.count()
                         if (remaining > 0) {
-                            when (val flushOutcome = UpstreamQueueFlusher(
-                                configProvider = configProvider,
-                                statusRecorder = statusRecorder,
-                                queueStore = queueStore,
-                                forwarder = forwarder,
-                                baselineStore = baselineStore,
-                                clock = clock,
-                                flushLock = flushLock
-                            ).flushAll(skipIfBusy = true)) {
+                            when (
+                                val flushOutcome = UpstreamQueueFlusher(
+                                    configProvider = configProvider,
+                                    statusRecorder = statusRecorder,
+                                    queueStore = queueStore,
+                                    forwarder = forwarder,
+                                    syncStateStore = syncStateStore,
+                                    onyxSink = onyxSink,
+                                    clock = clock,
+                                    flushLock = flushLock
+                                ).flushAll(skipIfBusy = true)
+                            ) {
                                 is FlushOutcome.RetryableFailure -> {
                                     piggybackError = flushOutcome.error
                                     retryScheduler.scheduleRetry()
@@ -272,6 +385,37 @@ class KosyncProxyEngine(
         }
     }
 
+    private fun rejectStalePut(
+        remote: ProgressSnapshot,
+        rejectedCandidate: ProgressSnapshot,
+        remotePayload: KosyncProtocol.ProgressPayload?
+    ): LocalHttpResponse {
+        val doc = remote.document
+        val priorSyncedTs = syncStateStore.getState(doc)?.latestSyncedTimestamp
+        syncStateStore.recordRemote(remote)
+        // Purge any queued stale entry for this document too.
+        val remaining = queueStore.removeByDocument(doc)
+        onQueueChanged(remaining)
+        // Keep Onyx Library aligned with the newer remote progress.
+        val payloadToApply = remotePayload
+            ?: KosyncProtocol.parseProgressPayload(remote.rawBody, fallbackDocument = doc)
+                ?.copy(timestamp = remote.timestamp)
+        if (payloadToApply != null && payloadToApply.percentage?.isPositive == true) {
+            onyxSink.applyProgress(payloadToApply, lastSyncedTimestamp = priorSyncedTs)
+        }
+
+        val err = "Blocked stale progress push (${doc.shortLabel()}): " +
+            "${KosyncProtocol.formatPercentLabel(rejectedCandidate.percentage)} (ts=${rejectedCandidate.timestamp}) " +
+            "<= server ${KosyncProtocol.formatPercentLabel(remote.percentage)} (ts=${remote.timestamp})"
+        statusRecorder.recordError(err, remaining)
+        val ackTs = requireNotNull(remote.timestamp)
+        return LocalHttpResponse.json(
+            statusCode = 200,
+            jsonBody = KosyncProtocol.formatPutAck(doc, ackTs),
+            extraHeaders = listOf("X-Boox-KOSync-Dropped" to "stale")
+        )
+    }
+
     private fun handleGetProgress(request: LocalHttpRequest, wireDoc: WireBookHash): LocalHttpResponse {
         val now = clock()
         val documentHash = wireDoc.normalized
@@ -279,7 +423,7 @@ class KosyncProxyEngine(
         val accept = KosyncProtocol.acceptHeader(request.header(KosyncProtocol.HEADER_ACCEPT))
 
         if (!config.hasUpstreamUrl) {
-            queuedGetFallbackResponse(documentHash)?.let { return it }
+            resolveOfflineGetFallback(documentHash)?.let { return it }
             val err = "Upstream KOSync URL not configured"
             statusRecorder.recordError(err, queueStore.count())
             return LocalHttpResponse.json(502, KosyncProtocol.jsonMessage(err))
@@ -298,21 +442,58 @@ class KosyncProxyEngine(
             is UpstreamOutcome.HttpResponse -> {
                 if (outcome.statusCode == 200) {
                     val bodyText = outcome.body.toString(Charsets.UTF_8)
-                    val payload = KosyncProtocol.parseProgressPayload(bodyText, fallbackDocument = documentHash)
-                    if (payload?.percentage != null) {
-                        // Record pulled progress in the persisted forward-only baseline.
-                        baselineStore.recordForwardProgress(documentHash, payload.percentage, now)
-                        if (payload.percentage.isPositive) {
-                            val onyxResult = onyxSink.applyProgress(payload, protectNewerLocal = true)
-                            if (onyxResult is OnyxWriteResult.Updated) {
-                                val pct = KosyncProtocol.formatPercentLabel(payload.percentage)
-                                statusRecorder.recordForwarded(
-                                    timestamp = now,
-                                    summary = "Pulled $pct • ${onyxResult.bookTitle} (Onyx updated)",
-                                    queuedCount = queueStore.count()
-                                )
-                            }
+                    val remotePayload = KosyncProtocol.parseProgressPayload(bodyText, fallbackDocument = documentHash)
+                    val remoteSnapshot = remotePayload?.toSnapshot(bodyText)
+                    val queuedSnapshot = queuedSnapshotFor(documentHash)
+
+                    when (val decision = ProgressConflictResolver.resolvePull(remoteSnapshot, queuedSnapshot)) {
+                        PullMergeDecision.NoProgress ->
+                            LocalHttpResponse.fromUpstream(outcome)
+
+                        is PullMergeDecision.MissingTimestamp -> {
+                            statusRecorder.recordError(decision.detail, queueStore.count())
+                            LocalHttpResponse.json(502, KosyncProtocol.jsonMessage(decision.detail))
                         }
+
+                        is PullMergeDecision.UseRemote -> {
+                            if (decision.staleLocalToDiscard != null) {
+                                val remaining = queueStore.removeByDocument(documentHash)
+                                onQueueChanged(remaining)
+                            }
+                            applyWinningRemoteOnGet(documentHash, decision.winner, remotePayload, now)
+                            LocalHttpResponse.fromUpstream(outcome)
+                        }
+
+                        is PullMergeDecision.UseLocal -> {
+                            decision.supersededRemote?.let { syncStateStore.recordRemote(it) }
+                            retryScheduler.scheduleRetry()
+                            val localTs = requireNotNull(decision.winner.timestamp)
+                            LocalHttpResponse.json(
+                                statusCode = 200,
+                                jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(decision.winner.rawBody, localTs),
+                                extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+                            )
+                        }
+                    }
+                } else if (outcome.statusCode == 404) {
+                    // Server reports no progress yet — if we have a valid timestamped local queued
+                    // record, serve it with its original timestamp intact.
+                    val queuedSnapshot = queuedSnapshotFor(documentHash)
+                    when (val decision = ProgressConflictResolver.resolvePull(remote = null, local = queuedSnapshot)) {
+                        is PullMergeDecision.UseLocal -> {
+                            retryScheduler.scheduleRetry()
+                            val localTs = requireNotNull(decision.winner.timestamp)
+                            LocalHttpResponse.json(
+                                statusCode = 200,
+                                jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(decision.winner.rawBody, localTs),
+                                extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+                            )
+                        }
+                        is PullMergeDecision.MissingTimestamp -> {
+                            statusRecorder.recordError(decision.detail, queueStore.count())
+                            LocalHttpResponse.json(502, KosyncProtocol.jsonMessage(decision.detail))
+                        }
+                        else -> LocalHttpResponse.fromUpstream(outcome)
                     }
                 } else if (KosyncProtocol.isAuthRejectedStatus(outcome.statusCode) || outcome.statusCode == 412) {
                     statusRecorder.recordError(
@@ -321,7 +502,7 @@ class KosyncProxyEngine(
                         queueStore.count()
                     )
                     if (KosyncProtocol.isAuthRejectedStatus(outcome.statusCode)) {
-                        queuedGetFallbackResponse(documentHash)?.let { return it }
+                        resolveOfflineGetFallback(documentHash)?.let { return it }
                         return LocalHttpResponse.json(
                             502,
                             KosyncProtocol.jsonMessage(
@@ -329,12 +510,14 @@ class KosyncProxyEngine(
                             )
                         )
                     }
+                    LocalHttpResponse.fromUpstream(outcome)
+                } else {
+                    LocalHttpResponse.fromUpstream(outcome)
                 }
-                LocalHttpResponse.fromUpstream(outcome)
             }
 
             is UpstreamOutcome.NetworkError -> {
-                queuedGetFallbackResponse(documentHash)?.let { return it }
+                resolveOfflineGetFallback(documentHash)?.let { return it }
                 statusRecorder.recordError(
                     "Upstream unreachable on GET progress: ${outcome.message}",
                     queueStore.count()
@@ -344,26 +527,78 @@ class KosyncProxyEngine(
         }
     }
 
-    private fun queuedGetFallbackResponse(documentHash: BookHash): LocalHttpResponse? {
-        val queued = queueStore.findLatestForDocument(documentHash) ?: return null
-        val baseline = baselineStore.getBaseline(documentHash)
-        val queuedPct = queued.percentage
-            ?: KosyncProtocol.parseProgressPayload(queued.requestBody, fallbackDocument = documentHash)?.percentage
-        // Never serve a queued body whose percentage is below the persisted baseline.
-        if (baseline != null && (queuedPct == null || queuedPct < baseline)) {
-            val remaining = queueStore.remove(queued.id)
-            statusRecorder.recordError(
-                "Dropped queued GET fallback regression (${documentHash.shortLabel()}): " +
-                    "${KosyncProtocol.formatPercentLabel(queuedPct)} < baseline ${baseline.toPercentLabel()}",
-                remaining
-            )
-            return null
+    private fun applyWinningRemoteOnGet(
+        documentHash: BookHash,
+        winner: ProgressSnapshot,
+        remotePayload: KosyncProtocol.ProgressPayload?,
+        now: EpochMillis
+    ) {
+        val priorSyncedTs = syncStateStore.getState(documentHash)?.latestSyncedTimestamp
+        syncStateStore.recordRemote(winner)
+        val payload = remotePayload?.copy(timestamp = winner.timestamp) ?: return
+        if (payload.percentage?.isPositive == true) {
+            val onyxResult = onyxSink.applyProgress(payload, lastSyncedTimestamp = priorSyncedTs)
+            if (onyxResult is OnyxWriteResult.Updated) {
+                val pct = KosyncProtocol.formatPercentLabel(payload.percentage)
+                statusRecorder.recordForwarded(
+                    timestamp = now,
+                    summary = "Pulled $pct • ${onyxResult.bookTitle} (Onyx updated)",
+                    queuedCount = queueStore.count()
+                )
+            }
         }
-        return LocalHttpResponse.json(
-            statusCode = 200,
-            jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(queued.requestBody, queued.createdAt),
-            extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+    }
+
+    private fun queuedSnapshotFor(documentHash: BookHash): ProgressSnapshot? {
+        val queued = queueStore.findLatestForDocument(documentHash) ?: return null
+        val parsed = KosyncProtocol.parseProgressPayload(queued.requestBody, fallbackDocument = documentHash)
+        return ProgressSnapshot(
+            document = documentHash,
+            progress = parsed?.progress,
+            percentage = queued.percentage ?: parsed?.percentage,
+            timestamp = queued.eventTimestamp,
+            rawBody = queued.requestBody
         )
+    }
+
+    private fun resolveOfflineGetFallback(documentHash: BookHash): LocalHttpResponse? {
+        val queued = queueStore.findLatestForDocument(documentHash) ?: return null
+        val parsed = KosyncProtocol.parseProgressPayload(queued.requestBody, fallbackDocument = documentHash)
+        val queuedSnap = ProgressSnapshot(
+            document = documentHash,
+            progress = parsed?.progress,
+            percentage = queued.percentage ?: parsed?.percentage,
+            timestamp = queued.eventTimestamp,
+            rawBody = queued.requestBody
+        )
+        val knownRemote = syncStateStore.getState(documentHash)?.lastRemote
+
+        return when (val decision = ProgressConflictResolver.resolvePull(remote = knownRemote, local = queuedSnap)) {
+            is PullMergeDecision.UseLocal -> {
+                val originalTs = requireNotNull(decision.winner.timestamp)
+                LocalHttpResponse.json(
+                    statusCode = 200,
+                    jsonBody = KosyncProtocol.enrichQueuedPayloadForGet(decision.winner.rawBody, originalTs),
+                    extraHeaders = listOf("X-Boox-KOSync-From-Queue" to "true")
+                )
+            }
+            is PullMergeDecision.UseRemote -> {
+                // Queued update is older than or equal to already-synced remote state: purge stale queue.
+                val remaining = queueStore.remove(queued.id)
+                onQueueChanged(remaining)
+                statusRecorder.recordError(
+                    "Dropped stale queued GET fallback (${documentHash.shortLabel()}): " +
+                        "ts=${queuedSnap.timestamp} <= synced ts=${decision.winner.timestamp}",
+                    remaining
+                )
+                null
+            }
+            is PullMergeDecision.MissingTimestamp -> {
+                statusRecorder.recordError(decision.detail, queueStore.count())
+                null
+            }
+            PullMergeDecision.NoProgress -> null
+        }
     }
 
     private fun enqueueAndAck(
@@ -372,6 +607,7 @@ class KosyncProxyEngine(
         acceptHeader: String,
         contentType: String?,
         percentage: ProgressFraction?,
+        eventTimestamp: EpochSeconds?,
         now: EpochMillis,
         summary: String,
         error: String
@@ -382,6 +618,7 @@ class KosyncProxyEngine(
             acceptHeader = acceptHeader,
             contentType = contentType,
             percentage = percentage,
+            eventTimestamp = eventTimestamp,
             createdAt = now,
             initialError = error
         )
@@ -389,8 +626,8 @@ class KosyncProxyEngine(
         statusRecorder.recordQueued(now, summary, queuedCount, error)
         onQueueChanged(queuedCount)
 
-        val ackBody = if (document != null) {
-            KosyncProtocol.formatPutAck(document, now.toSeconds())
+        val ackBody = if (document != null && eventTimestamp != null) {
+            KosyncProtocol.formatPutAck(document, eventTimestamp)
         } else {
             KosyncProtocol.jsonMessage("Queued")
         }
@@ -414,7 +651,7 @@ class KosyncProxyEngine(
         return when (onyxResult) {
             is OnyxWriteResult.Updated -> "Onyx ${onyxResult.progressText}"
             is OnyxWriteResult.Unchanged -> "Onyx up to date"
-            is OnyxWriteResult.SkippedLocalNewer -> "Onyx kept newer local"
+            is OnyxWriteResult.SkippedLocalNewer -> "Onyx kept newer synced progress"
             is OnyxWriteResult.NotFoundInOnyx -> "not indexed in Onyx"
             is OnyxWriteResult.PermissionMissing -> "need All Files Access"
             is OnyxWriteResult.ProviderUnavailable -> "Onyx unavailable"

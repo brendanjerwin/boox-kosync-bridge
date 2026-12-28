@@ -86,9 +86,9 @@ value class WholePercent private constructor(val value: Int) : Comparable<WholeP
  * Reading progress fraction guaranteed finite and in `[0.0, 1.0]`.
  *
  * Missing, null, non-numeric, or out-of-range wire values NEVER silently
- * default to `0.0` — [of] returns `null` for any invalid input, and valid
- * regression protection is enforced via the persisted per-document forward-only
- * baseline in [com.booxkosync.bridge.queue.ProgressBaselineStore].
+ * default to `0.0` — [of] returns `null` for any invalid input, and sync
+ * conflict resolution is enforced strictly by timestamp via
+ * [ProgressConflictResolver] and [ProgressSyncStateStore].
  *
  * Single conversion point to [WholePercent] via [toTruncatedPercent], matching
  * Kobalt's truncation convention (`document_navigator.cpp` + `reading_progress.cpp`).

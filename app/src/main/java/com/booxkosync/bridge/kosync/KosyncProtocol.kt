@@ -7,7 +7,9 @@ import com.booxkosync.bridge.domain.DeviceId
 import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.EpochSeconds
 import com.booxkosync.bridge.domain.OnyxReadingStatus
+import com.booxkosync.bridge.domain.ParsedTimestamp
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ProgressSnapshot
 import com.booxkosync.bridge.domain.WireBookHash
 import org.json.JSONObject
 
@@ -103,8 +105,21 @@ object KosyncProtocol {
         val percentage: ProgressFraction?,
         val device: String?,
         val deviceId: DeviceId?,
-        val timestamp: EpochSeconds?
-    )
+        val timestamp: EpochSeconds?,
+        val parsedTimestamp: ParsedTimestamp =
+            if (timestamp != null) ParsedTimestamp.Valid(timestamp) else ParsedTimestamp.Absent
+    ) {
+        fun toSnapshot(
+            rawBody: String,
+            timestampOverride: EpochSeconds? = timestamp
+        ): ProgressSnapshot = ProgressSnapshot(
+            document = document,
+            progress = progress,
+            percentage = percentage,
+            timestamp = timestampOverride,
+            rawBody = rawBody
+        )
+    }
 
     data class OnyxProgressMapping(
         val readingStatus: OnyxReadingStatus,
@@ -143,8 +158,8 @@ object KosyncProtocol {
         val progress = obj.optNonEmptyString(GeneratedKosyncContract.FIELD_PROGRESS)
         val device = obj.optNonEmptyString(GeneratedKosyncContract.FIELD_DEVICE)
         val deviceId = DeviceId.ofOrNull(obj.optNonEmptyString(GeneratedKosyncContract.FIELD_DEVICE_ID))
-        val timestamp = obj.optPositiveLong(GeneratedKosyncContract.FIELD_TIMESTAMP)
-            ?.let { EpochSeconds.ofPositive(it) }
+        val parsedTimestamp = obj.parseTimestampField(GeneratedKosyncContract.FIELD_TIMESTAMP)
+        val timestamp = (parsedTimestamp as? ParsedTimestamp.Valid)?.value
 
         return ProgressPayload(
             document = document,
@@ -152,7 +167,8 @@ object KosyncProtocol {
             percentage = percentage,
             device = device,
             deviceId = deviceId,
-            timestamp = timestamp
+            timestamp = timestamp,
+            parsedTimestamp = parsedTimestamp
         )
     }
 
@@ -280,11 +296,28 @@ object KosyncProtocol {
     }
 
     /**
+     * Extracts a positive `"timestamp"` field from a KOSync PUT acknowledgement
+     * JSON body (e.g. reference server's `{"document":...,"timestamp":1790007000}`).
+     */
+    fun extractResponseTimestamp(jsonText: String): EpochSeconds? {
+        val trimmed = jsonText.trim()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) return null
+        val obj = try {
+            JSONObject(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
+        return (obj.parseTimestampField(GeneratedKosyncContract.FIELD_TIMESTAMP) as? ParsedTimestamp.Valid)?.value
+    }
+
+    /**
      * Synthesizes a KOSync GET /syncs/progress/:document response from a queued
-     * PUT payload so a reader can recover its own latest offline progress.
+     * PUT payload so a reader can recover its own latest offline progress,
+     * strictly preserving the record's original [originalTimestamp] (never
+     * stamping a fresh wall-clock `now`).
      *
      * Byte-for-byte unknown-field preservation:
-     * - If `timestamp` is already present and non-null, returns [rawPutBody]
+     * - If a valid positive `timestamp` is already present, returns [rawPutBody]
      *   completely verbatim without re-serialization.
      * - If `timestamp` is absent on a standard JSON object, splices
      *   `"timestamp":<epoch>` directly before the closing `}` after validating
@@ -295,14 +328,14 @@ object KosyncProtocol {
      *   must be replaced in-place (avoiding duplicate keys while still retaining
      *   all unknown keys).
      */
-    fun enrichQueuedPayloadForGet(rawPutBody: String, createdAt: EpochMillis): String {
+    fun enrichQueuedPayloadForGet(rawPutBody: String, originalTimestamp: EpochSeconds): String {
         return try {
             val tsKey = GeneratedKosyncContract.FIELD_TIMESTAMP
             val obj = JSONObject(rawPutBody)
-            if (obj.has(tsKey) && !obj.isNull(tsKey)) {
+            if (obj.parseTimestampField(tsKey) is ParsedTimestamp.Valid) {
                 return rawPutBody
             }
-            val tsValue = createdAt.toSeconds().value
+            val tsValue = originalTimestamp.value
             if (!obj.has(tsKey)) {
                 val closeIdx = rawPutBody.lastIndexOf('}')
                 if (closeIdx >= 0 && rawPutBody.substring(closeIdx + 1).isBlank()) {
@@ -353,13 +386,20 @@ object KosyncProtocol {
         return parsed?.takeIf { it.isFinite() }
     }
 
-    private fun JSONObject.optPositiveLong(key: String): Long? {
-        if (!has(key) || isNull(key)) return null
-        val parsed = when (val raw = opt(key)) {
-            is Number -> raw.toLong()
+    private fun JSONObject.parseTimestampField(key: String): ParsedTimestamp {
+        if (!has(key)) return ParsedTimestamp.Absent
+        if (isNull(key)) return ParsedTimestamp.Invalid("timestamp is null")
+        val raw = opt(key)
+        val parsed = when (raw) {
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite()) d.toLong() else null
+            }
             is String -> raw.trim().toLongOrNull()
             else -> null
-        }
-        return parsed?.takeIf { it > 0L }
+        } ?: return ParsedTimestamp.Invalid("timestamp '$raw' is not numeric")
+        val valid = EpochSeconds.ofPositive(parsed)
+            ?: return ParsedTimestamp.Invalid("timestamp $parsed must be a positive Unix epoch")
+        return ParsedTimestamp.Valid(valid)
     }
 }

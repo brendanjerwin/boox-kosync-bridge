@@ -72,7 +72,7 @@ class KosyncProxyService : Service() {
             queueStore = queueStore,
             forwarder = forwarder,
             retryScheduler = retryScheduler,
-            baselineStore = queueStore,
+            syncStateStore = queueStore,
             onQueueChanged = { queuedCount -> updateNotificationIfChanged(queuedCount) }
         )
     }
