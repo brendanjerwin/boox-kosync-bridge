@@ -6,12 +6,22 @@ import com.booxkosync.bridge.data.SyncStatusRecorder
 import com.booxkosync.bridge.data.SyncStatusSnapshot
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.EndpointReachabilityProbe
 import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ReachabilityProbeResult
+import com.booxkosync.bridge.domain.ServerEndpoint
+import com.booxkosync.bridge.domain.TailnetConnectionBudget
+import com.booxkosync.bridge.domain.TailnetConnectionPolicy
+import com.booxkosync.bridge.domain.TailscaleConnectRequestResult
+import com.booxkosync.bridge.domain.TailscaleTunnelRequester
+import com.booxkosync.bridge.domain.VpnTransportState
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
+import com.booxkosync.bridge.tailnet.TestTailnetEnsurers
+import okhttp3.Dns
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -19,6 +29,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.InetAddress
 import java.util.concurrent.locks.ReentrantLock
 
 class InMemoryUpdateQueueStore : UpdateQueueStore {
@@ -157,6 +168,7 @@ class UpstreamQueueFlusherTest {
     private lateinit var server: MockWebServer
 
     private val defaultKey = requireNotNull(KosyncAuthKey.parseHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    private val nonTailnetEnsurer = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
 
     @Before
     fun setUp() {
@@ -227,7 +239,7 @@ class UpstreamQueueFlusherTest {
 
         val status = InMemorySyncStatusRecorder()
         val cfg = provider()
-        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+        OkHttpUpstreamForwarder(cfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(
                 configProvider = cfg,
                 statusRecorder = status,
@@ -274,7 +286,7 @@ class UpstreamQueueFlusherTest {
 
         val status = InMemorySyncStatusRecorder()
         val cfg = provider()
-        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+        OkHttpUpstreamForwarder(cfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(cfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
 
             server.enqueue(MockResponse().setResponseCode(503).setBody("Service Unavailable"))
@@ -294,7 +306,7 @@ class UpstreamQueueFlusherTest {
         val deadUrl = BaseUrl.parseOrNull(dead.url("").toString())
         dead.shutdown()
         val deadCfg = provider(url = deadUrl)
-        OkHttpUpstreamForwarder(deadCfg).use { forwarder ->
+        OkHttpUpstreamForwarder(deadCfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(deadCfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
             val netResult = flusher.flushAll(skipIfBusy = false)
             assertTrue(netResult is FlushOutcome.RetryableFailure)
@@ -329,7 +341,7 @@ class UpstreamQueueFlusherTest {
                 booxWhitelistConfirmed = true
             )
         }
-        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+        OkHttpUpstreamForwarder(cfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(cfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
 
             server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
@@ -361,7 +373,7 @@ class UpstreamQueueFlusherTest {
 
         // Empty queue
         val cfg = provider()
-        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+        OkHttpUpstreamForwarder(cfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(cfg, status, queue, forwarder, baselines, flushLock = lock)
             assertEquals(FlushOutcome.AllFlushed(0), flusher.flushAll(skipIfBusy = false))
 
@@ -416,7 +428,7 @@ class UpstreamQueueFlusherTest {
             initialError = "no url"
         )
         val noUrlCfg = provider(url = null)
-        OkHttpUpstreamForwarder(noUrlCfg).use { forwarder ->
+        OkHttpUpstreamForwarder(noUrlCfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(noUrlCfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
             val res = flusher.flushAll(skipIfBusy = false)
             assertTrue(res is FlushOutcome.NonRetryableFailure)
@@ -443,12 +455,94 @@ class UpstreamQueueFlusherTest {
 
         val status = InMemorySyncStatusRecorder()
         val cfg = provider()
-        OkHttpUpstreamForwarder(cfg).use { forwarder ->
+        OkHttpUpstreamForwarder(cfg, nonTailnetEnsurer).use { forwarder ->
             val flusher = UpstreamQueueFlusher(cfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
             assertEquals(FlushOutcome.AllFlushed(1), flusher.flushAll(skipIfBusy = false))
             val req = server.takeRequest()
             assertEquals(rawBody, req.body.readUtf8())
             assertEquals(pct(0.65), baselines.getBaseline(hash("59d481d168cca6267322f150c5f6a2a3")))
+        }
+    }
+
+    @Test
+    fun keepsQueuedUpdateForBackoffRetryWhenTailnetBudgetExpiresThenFlushesWhenTunnelRises() {
+        val queue = InMemoryUpdateQueueStore()
+        val baselines = InMemoryProgressBaselineStore()
+        val status = InMemorySyncStatusRecorder()
+        val doc = hash("feedface0123456789abcdef01234567")
+        val rawBody = """{"document":"${doc.value}","percentage":0.72}"""
+        queue.enqueueOrReplace(
+            document = doc,
+            requestBody = rawBody,
+            acceptHeader = GeneratedKosyncContract.ACCEPT_V1,
+            contentType = "application/json",
+            percentage = pct(0.72),
+            createdAt = EpochMillis(1_000L),
+            initialError = "offline"
+        )
+
+        val tailnetCfg = provider(url = BaseUrl.parseOrNull("http://sync.tail1234.ts.net:${server.port}"))
+        val loopbackDnsClient = OkHttpUpstreamForwarder.defaultClient().newBuilder()
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByName("127.0.0.1"))
+            })
+            .build()
+
+        try {
+            // 1. Tailnet bring-up times out -> item remains queued and flusher signals RetryableFailure
+            var now = 0L
+            val timedOutPolicy = TailnetConnectionPolicy(
+                tunnelRequester = object : TailscaleTunnelRequester {
+                    override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                    override fun requestConnect() = TailscaleConnectRequestResult.Requested
+                },
+                reachabilityProbe = object : EndpointReachabilityProbe {
+                    override fun probe(endpoint: ServerEndpoint, timeoutMs: Long): ReachabilityProbeResult {
+                        now += timeoutMs
+                        return ReachabilityProbeResult.Unreachable("tailscale starting")
+                    }
+                },
+                budget = TailnetConnectionBudget(500L, 200L, 100L, 200L, 0.0),
+                monotonicTimeMs = { now },
+                sleeper = { now += it },
+                jitterSource = { 0.0 },
+                singleFlightLock = ReentrantLock()
+            )
+            OkHttpUpstreamForwarder(tailnetCfg, timedOutPolicy, client = loopbackDnsClient).use { forwarder ->
+                val flusher = UpstreamQueueFlusher(tailnetCfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
+                val res = flusher.flushAll(skipIfBusy = false)
+                assertTrue("must retry rather than drop on tailnet timeout", res is FlushOutcome.RetryableFailure)
+                assertEquals(1, queue.count())
+                assertEquals(1, queue.listPending().single().attemptCount)
+                assertTrue(status.getStatus().lastError.contains("tailscale starting"))
+            }
+
+            // 2. Subsequent retry brings tunnel up -> queued update flushes and baseline advances
+            val connectingPolicy = TailnetConnectionPolicy(
+                tunnelRequester = object : TailscaleTunnelRequester {
+                    override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                    override fun requestConnect() = TailscaleConnectRequestResult.Requested
+                },
+                reachabilityProbe = object : EndpointReachabilityProbe {
+                    override fun probe(endpoint: ServerEndpoint, timeoutMs: Long) = ReachabilityProbeResult.Reachable
+                },
+                budget = TailnetConnectionBudget.DEFAULT,
+                monotonicTimeMs = { 0L },
+                sleeper = {},
+                jitterSource = { 0.0 },
+                singleFlightLock = ReentrantLock()
+            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"document":"${doc.value}","timestamp":10}"""))
+            OkHttpUpstreamForwarder(tailnetCfg, connectingPolicy, client = loopbackDnsClient).use { forwarder ->
+                val flusher = UpstreamQueueFlusher(tailnetCfg, status, queue, forwarder, baselines, flushLock = ReentrantLock())
+                assertEquals(FlushOutcome.AllFlushed(1), flusher.flushAll(skipIfBusy = false))
+                assertEquals(0, queue.count())
+                assertEquals(pct(0.72), baselines.getBaseline(doc))
+                assertEquals(rawBody, server.takeRequest().body.readUtf8())
+            }
+        } finally {
+            OkHttpUpstreamForwarder.shutdownClient(loopbackDnsClient)
         }
     }
 }

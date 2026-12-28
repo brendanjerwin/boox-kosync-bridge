@@ -41,6 +41,7 @@ import com.booxkosync.bridge.onyx.OnyxQueryResult
 import com.booxkosync.bridge.queue.SqlitePendingUpdateStore
 import com.booxkosync.bridge.queue.UpstreamFlushWorker
 import com.booxkosync.bridge.service.KosyncProxyService
+import com.booxkosync.bridge.tailnet.AndroidTailnetConnector
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -357,7 +358,14 @@ class MainActivity : AppCompatActivity() {
         showConfigFeedback(getString(R.string.feedback_testing_upstream, GeneratedKosyncContract.AUTH_PATH, url))
 
         runIo {
-            val result = OkHttpUpstreamForwarder.verifyCredentials(url, username, authKey)
+            val result = AndroidTailnetConnector.createEnsurer(applicationContext).use { tailnetEnsurer ->
+                OkHttpUpstreamForwarder.verifyCredentials(
+                    baseUrl = url,
+                    username = username,
+                    authKey = authKey,
+                    tailnetEnsurer = tailnetEnsurer
+                )
+            }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 btnTestUpstream.isEnabled = true

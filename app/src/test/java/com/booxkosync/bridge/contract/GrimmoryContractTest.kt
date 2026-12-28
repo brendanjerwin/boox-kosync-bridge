@@ -13,6 +13,7 @@ import com.booxkosync.bridge.kosync.KosyncProtocol
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.kosync.UpstreamOutcome
 import com.booxkosync.bridge.kosync.UpstreamRequest
+import com.booxkosync.bridge.tailnet.TestTailnetEnsurers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,6 +38,7 @@ class GrimmoryContractTest {
     private lateinit var dispatcher: GrimmoryStubDispatcher
 
     private val fixtureKey: KosyncAuthKey = requireNotNull(KosyncAuthKey.parseHex(GrimmoryContract.FIXTURE_STORED_MD5))
+    private val nonTailnetEnsurer = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
 
     @Before
     fun setUp() {
@@ -88,7 +90,8 @@ class GrimmoryContractTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = baseUrl(),
             username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = fixtureKey
+            authKey = fixtureKey,
+            tailnetEnsurer = nonTailnetEnsurer
         )
         assertTrue("expected Success, got $result", result is AuthTestResult.Success)
 
@@ -105,7 +108,8 @@ class GrimmoryContractTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = baseUrl(),
             username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = wrongKey
+            authKey = wrongKey,
+            tailnetEnsurer = nonTailnetEnsurer
         )
         assertTrue("expected Failure, got $result", result is AuthTestResult.Failure)
         val message = (result as AuthTestResult.Failure).message
@@ -120,7 +124,8 @@ class GrimmoryContractTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = baseUrl(),
             username = "no-such-user",
-            authKey = fixtureKey
+            authKey = fixtureKey,
+            tailnetEnsurer = nonTailnetEnsurer
         )
         assertTrue("expected Failure, got $result", result is AuthTestResult.Failure)
     }
@@ -155,7 +160,7 @@ class GrimmoryContractTest {
                 booxWhitelistConfirmed = true
             )
         }
-        OkHttpUpstreamForwarder(configProvider).use { forwarder ->
+        OkHttpUpstreamForwarder(configProvider, nonTailnetEnsurer).use { forwarder ->
             val fwdOutcome = forwarder.forward(
                 UpstreamRequest(
                     method = "GET",
@@ -169,7 +174,8 @@ class GrimmoryContractTest {
             val testResult = OkHttpUpstreamForwarder.verifyCredentials(
                 baseUrl = baseUrl(),
                 username = GrimmoryContract.FIXTURE_USERNAME,
-                authKey = fixtureKey
+                authKey = fixtureKey,
+                tailnetEnsurer = nonTailnetEnsurer
             )
             assertTrue(testResult is AuthTestResult.Success)
 
@@ -260,7 +266,8 @@ class GrimmoryContractTest {
             val result = OkHttpUpstreamForwarder.verifyCredentials(
                 baseUrl = wrongUrl,
                 username = GrimmoryContract.FIXTURE_USERNAME,
-                authKey = fixtureKey
+                authKey = fixtureKey,
+                tailnetEnsurer = nonTailnetEnsurer
             )
             assertTrue("expected Failure for $wrongPrefix, got $result", result is AuthTestResult.Failure)
             val failure = result as AuthTestResult.Failure
@@ -285,7 +292,8 @@ class GrimmoryContractTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = rootUrl,
             username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = fixtureKey
+            authKey = fixtureKey,
+            tailnetEnsurer = nonTailnetEnsurer
         )
         assertTrue("expected Failure for bare root HTML, got $result", result is AuthTestResult.Failure)
         val failure = result as AuthTestResult.Failure
@@ -307,7 +315,8 @@ class GrimmoryContractTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = pastedUrl,
             username = GrimmoryContract.FIXTURE_USERNAME,
-            authKey = fixtureKey
+            authKey = fixtureKey,
+            tailnetEnsurer = nonTailnetEnsurer
         )
         assertTrue("expected Success after stripping /users/auth, got $result", result is AuthTestResult.Success)
         assertEquals(expectedNormalized, (result as AuthTestResult.Success).normalizedBaseUrl!!.value)
@@ -345,7 +354,7 @@ class GrimmoryContractTest {
             """{"document":"$docHash","progress":"/body/p[15]/text().0","percentage":0.48,"device":"KOReader","device_id":"kr-boox","metadata":{"title":"Café — 村上春樹"},"x_opaque_flag":true}"""
         )
 
-        OkHttpUpstreamForwarder(configuredProvider()).use { forwarder ->
+        OkHttpUpstreamForwarder(configuredProvider(), nonTailnetEnsurer).use { forwarder ->
             for (rawBody in payloads) {
                 val putOutcome = forwarder.forward(
                     UpstreamRequest(

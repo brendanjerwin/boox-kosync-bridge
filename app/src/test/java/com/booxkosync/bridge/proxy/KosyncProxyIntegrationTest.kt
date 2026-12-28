@@ -6,10 +6,19 @@ import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.BookHash
+import com.booxkosync.bridge.domain.EndpointReachabilityProbe
 import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
 import com.booxkosync.bridge.domain.ProgressFraction
+import com.booxkosync.bridge.domain.ReachabilityProbeResult
+import com.booxkosync.bridge.domain.ServerEndpoint
+import com.booxkosync.bridge.domain.TailnetConnectionBudget
+import com.booxkosync.bridge.domain.TailnetConnectionEnsurer
+import com.booxkosync.bridge.domain.TailnetConnectionPolicy
+import com.booxkosync.bridge.domain.TailscaleConnectRequestResult
+import com.booxkosync.bridge.domain.TailscaleTunnelRequester
+import com.booxkosync.bridge.domain.VpnTransportState
 import com.booxkosync.bridge.kosync.AuthTestResult
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
 import com.booxkosync.bridge.kosync.KosyncProtocol
@@ -22,6 +31,8 @@ import com.booxkosync.bridge.queue.InMemorySyncStatusRecorder
 import com.booxkosync.bridge.queue.InMemoryUpdateQueueStore
 import com.booxkosync.bridge.queue.RetryScheduler
 import com.booxkosync.bridge.queue.UpstreamQueueFlusher
+import com.booxkosync.bridge.tailnet.TestTailnetEnsurers
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -38,6 +49,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,6 +67,7 @@ class KosyncProxyIntegrationTest {
     private lateinit var proxyServer: LoopbackProxyServer
     private lateinit var configProvider: BridgeConfigProvider
     private lateinit var flushLock: ReentrantLock
+    private lateinit var upstreamClient: OkHttpClient
     private lateinit var forwarder: OkHttpUpstreamForwarder
     private lateinit var queueStore: InMemoryUpdateQueueStore
     private lateinit var baselineStore: InMemoryProgressBaselineStore
@@ -76,6 +89,9 @@ class KosyncProxyIntegrationTest {
     @Volatile
     private var onyxResultOverride: ((KosyncProtocol.ProgressPayload) -> OnyxWriteResult)? = null
 
+    @Volatile
+    private var tailnetEnsurerOverride: TailnetConnectionEnsurer = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
+
     private fun hash(s: String): BookHash = requireNotNull(BookHash.parse(s))
     private fun pct(v: Double): ProgressFraction = requireNotNull(ProgressFraction.of(v))
 
@@ -89,6 +105,7 @@ class KosyncProxyIntegrationTest {
         configUsernameOverride = GrimmoryContract.FIXTURE_USERNAME
         configAuthKeyOverride = requireNotNull(KosyncAuthKey.parseHex(GrimmoryContract.FIXTURE_STORED_MD5))
         onyxResultOverride = null
+        tailnetEnsurerOverride = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
 
         queueStore = InMemoryUpdateQueueStore()
         baselineStore = InMemoryProgressBaselineStore()
@@ -139,7 +156,20 @@ class KosyncProxyIntegrationTest {
             }
         }
 
-        forwarder = OkHttpUpstreamForwarder(configProvider)
+        val delegatingEnsurer = object : TailnetConnectionEnsurer {
+            override fun ensureConnection(baseUrl: BaseUrl) = tailnetEnsurerOverride.ensureConnection(baseUrl)
+        }
+        upstreamClient = OkHttpUpstreamForwarder.defaultClient().newBuilder()
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    if (hostname.endsWith(".ts.net", ignoreCase = true)) {
+                        listOf(InetAddress.getByName("127.0.0.1"))
+                    } else {
+                        Dns.SYSTEM.lookup(hostname)
+                    }
+            })
+            .build()
+        forwarder = OkHttpUpstreamForwarder(configProvider, delegatingEnsurer, client = upstreamClient)
         val engine = KosyncProxyEngine(
             configProvider = configProvider,
             statusRecorder = statusRecorder,
@@ -163,6 +193,7 @@ class KosyncProxyIntegrationTest {
     fun tearDown() {
         proxyServer.stop()
         forwarder.close()
+        OkHttpUpstreamForwarder.shutdownClient(upstreamClient)
         runCatching { upstream.shutdown() }
     }
 
@@ -782,7 +813,8 @@ class KosyncProxyIntegrationTest {
             val authTest = OkHttpUpstreamForwarder.verifyCredentials(
                 baseUrl = upstreamUrlOverride!!.value,
                 username = refUser,
-                authKey = refKey
+                authKey = refKey,
+                tailnetEnsurer = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
             )
             assertTrue(authTest is AuthTestResult.Success)
         } finally {
@@ -963,5 +995,118 @@ class KosyncProxyIntegrationTest {
         }
         assertEquals(higherWithMeta, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
         assertEquals(pct(0.91), baselineStore.getBaseline(hash(docHash)))
+    }
+
+    @Test
+    fun tailnetPutRaisesTunnelThenForwardsAndQueuesWithoutDroppingOnTimeoutOrMissingTailscale() {
+        val tailnetBase = requireNotNull(
+            BaseUrl.parseOrNull("http://reader-srv.tail9999.ts.net:${upstream.port}${GrimmoryContract.ROUTE_PREFIX}")
+        )
+        upstreamUrlOverride = tailnetBase
+        val docHash = "cafebabe0123456789abcdef01234567"
+
+        // 1. Tailscale NOT installed -> explicit error recorded, update durably queued (never dropped)
+        tailnetEnsurerOverride = TailnetConnectionPolicy(
+            tunnelRequester = object : TailscaleTunnelRequester {
+                override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                override fun requestConnect() = TailscaleConnectRequestResult.AppNotInstalled(
+                    "Tailscale Android app (com.tailscale.ipn) is not installed"
+                )
+            },
+            reachabilityProbe = object : EndpointReachabilityProbe {
+                override fun probe(endpoint: ServerEndpoint, timeoutMs: Long) =
+                    ReachabilityProbeResult.Unreachable("unused")
+            },
+            budget = TailnetConnectionBudget.DEFAULT,
+            monotonicTimeMs = { 0L },
+            sleeper = {},
+            jitterSource = { 0.0 },
+            singleFlightLock = ReentrantLock()
+        )
+        val firstPut = """{"document":"$docHash","percentage":0.30,"progress":"/body/p[30]"}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress").put(firstPut.toRequestBody("application/json".toMediaType())).build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("true", resp.header("X-Boox-KOSync-Queued"))
+        }
+        assertEquals(1, queueStore.count())
+        assertEquals(1, retryCount.get())
+        assertTrue(statusRecorder.getStatus().lastError.contains("com.tailscale.ipn"))
+        assertEquals(0, dispatcher.recordedRequests.size)
+
+        // 2. Tunnel cannot be raised within budget -> update stays queued for retry/backoff
+        var nowTimeout = 0L
+        tailnetEnsurerOverride = TailnetConnectionPolicy(
+            tunnelRequester = object : TailscaleTunnelRequester {
+                override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                override fun requestConnect() = TailscaleConnectRequestResult.Requested
+            },
+            reachabilityProbe = object : EndpointReachabilityProbe {
+                override fun probe(endpoint: ServerEndpoint, timeoutMs: Long): ReachabilityProbeResult {
+                    nowTimeout += timeoutMs
+                    return ReachabilityProbeResult.Unreachable("no route to tailnet")
+                }
+            },
+            budget = TailnetConnectionBudget(600L, 250L, 100L, 250L, 0.0),
+            monotonicTimeMs = { nowTimeout },
+            sleeper = { nowTimeout += it },
+            jitterSource = { 0.0 },
+            singleFlightLock = ReentrantLock()
+        )
+        val secondPut = """{"document":"$docHash","percentage":0.45,"progress":"/body/p[45]"}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress").put(secondPut.toRequestBody("application/json".toMediaType())).build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("true", resp.header("X-Boox-KOSync-Queued"))
+        }
+        assertEquals(1, queueStore.count())
+        assertEquals(2, retryCount.get())
+        assertTrue(statusRecorder.getStatus().lastError.contains("no route to tailnet"))
+        assertEquals(0, dispatcher.recordedRequests.size)
+
+        // 3. Tunnel comes up on 2nd probe -> forward succeeds and clears queue
+        var nowConnect = 0L
+        var connectIntents = 0
+        var probeCount = 0
+        tailnetEnsurerOverride = TailnetConnectionPolicy(
+            tunnelRequester = object : TailscaleTunnelRequester {
+                override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                override fun requestConnect(): TailscaleConnectRequestResult {
+                    connectIntents++
+                    return TailscaleConnectRequestResult.Requested
+                }
+            },
+            reachabilityProbe = object : EndpointReachabilityProbe {
+                override fun probe(endpoint: ServerEndpoint, timeoutMs: Long): ReachabilityProbeResult {
+                    probeCount++
+                    nowConnect += 50L
+                    return if (probeCount == 1) {
+                        ReachabilityProbeResult.Unreachable("handshake in progress")
+                    } else {
+                        ReachabilityProbeResult.Reachable
+                    }
+                }
+            },
+            budget = TailnetConnectionBudget(2_000L, 500L, 100L, 500L, 0.0),
+            monotonicTimeMs = { nowConnect },
+            sleeper = { nowConnect += it },
+            jitterSource = { 0.0 },
+            singleFlightLock = ReentrantLock()
+        )
+        val thirdPut = """{"document":"$docHash","percentage":0.55,"progress":"/body/p[55]"}"""
+        httpClient.newCall(
+            proxyRequest("/syncs/progress").put(thirdPut.toRequestBody("application/json".toMediaType())).build()
+        ).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertNull(resp.header("X-Boox-KOSync-Queued"))
+            assertTrue(resp.body!!.string().contains(GrimmoryContract.PROGRESS_UPDATE_STATUS_VALUE))
+        }
+        assertEquals(1, connectIntents)
+        assertEquals(2, probeCount)
+        assertEquals(0, queueStore.count())
+        assertEquals(pct(0.55), baselineStore.getBaseline(hash(docHash)))
+        assertEquals(thirdPut, dispatcher.lastRequestTo(GrimmoryContract.PROGRESS_PUT_PATH)?.body?.clone()?.readUtf8())
     }
 }

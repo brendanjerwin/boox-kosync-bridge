@@ -26,6 +26,14 @@ KOSync-compatible server — including `sync.koreader.rocks`, self-hosted
 - **Store-and-forward offline queue:** updates made offline or during upstream
   outages persist in SQLite and flush automatically on the next sync or via
   WorkManager exponential backoff.
+- **On-demand Tailscale connection for tailnet upstreams:** when the configured
+  upstream host is a Tailscale MagicDNS name (`*.ts.net`) or RFC 6598 CGNAT
+  address (`100.64.0.0/10`), forward attempts automatically request the
+  Tailscale Android tunnel via `com.tailscale.ipn.CONNECT_VPN` and wait with
+  bounded deadlines, per-probe timeouts, and jittered exponential backoff
+  before forwarding (keeping updates queued if the tunnel cannot be raised).
+  LAN and public servers bypass Tailscale handling completely, with zero idle
+  timers or polling.
 - **Forward-only progress baseline guard:** persists a per-document high-water
   baseline across restarts so a freshly opened reader session at `0%` cannot
   overwrite newer upstream reading progress.

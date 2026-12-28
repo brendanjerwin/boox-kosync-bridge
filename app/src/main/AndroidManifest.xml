@@ -2,10 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Android 11+ package visibility for Onyx stock library ContentProvider -->
+    <!-- Android 11+ package visibility for Onyx stock library ContentProvider and Tailscale VPN intents -->
     <queries>
         <package android:name="com.onyx.kreader" />
         <provider android:authorities="com.onyx.content.database.ContentProvider" />
+        <package android:name="com.tailscale.ipn" />
+        <intent>
+            <action android:name="com.tailscale.ipn.CONNECT_VPN" />
+        </intent>
     </queries>
 
     <uses-permission android:name="android.permission.INTERNET" />

@@ -3,8 +3,18 @@ package com.booxkosync.bridge.kosync
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.EndpointReachabilityProbe
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
+import com.booxkosync.bridge.domain.ReachabilityProbeResult
+import com.booxkosync.bridge.domain.ServerEndpoint
+import com.booxkosync.bridge.domain.TailnetConnectionBudget
+import com.booxkosync.bridge.domain.TailnetConnectionPolicy
+import com.booxkosync.bridge.domain.TailscaleConnectRequestResult
+import com.booxkosync.bridge.domain.TailscaleTunnelRequester
+import com.booxkosync.bridge.domain.VpnTransportState
+import com.booxkosync.bridge.tailnet.TestTailnetEnsurers
+import okhttp3.Dns
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -17,7 +27,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.locks.ReentrantLock
 
 class UpstreamKosyncClientTest {
 
@@ -35,6 +47,7 @@ class UpstreamKosyncClientTest {
     }
 
     private fun key(hex: String): KosyncAuthKey = requireNotNull(KosyncAuthKey.parseHex(hex))
+    private val nonTailnetEnsurer = TestTailnetEnsurers.assertNeverInvokedForNonTailnet()
 
     private fun configProvider(
         path: String? = "/api/koreader",
@@ -62,7 +75,7 @@ class UpstreamKosyncClientTest {
                 .setBody("""{"document":"deadbeef","timestamp":1790006348}""")
         )
 
-        OkHttpUpstreamForwarder(configProvider()).use { forwarder ->
+        OkHttpUpstreamForwarder(configProvider(), nonTailnetEnsurer).use { forwarder ->
             val body = """{"document":"deadbeef","percentage":0.5}""".toByteArray()
             val outcome = forwarder.forward(
                 UpstreamRequest(
@@ -93,7 +106,7 @@ class UpstreamKosyncClientTest {
 
     @Test
     fun returnsNetworkErrorWhenUpstreamUrlIsUnconfigured() {
-        OkHttpUpstreamForwarder(configProvider(path = null)).use { forwarder ->
+        OkHttpUpstreamForwarder(configProvider(path = null), nonTailnetEnsurer).use { forwarder ->
             val outcome = forwarder.forward(
                 UpstreamRequest(
                     method = "GET",
@@ -110,7 +123,7 @@ class UpstreamKosyncClientTest {
     fun omitsAuthHeadersWhenConfiguredCredentialsAreIncomplete() {
         server.enqueue(MockResponse().setResponseCode(401).setBody("{}"))
 
-        OkHttpUpstreamForwarder(configProvider(username = "reader1", authKey = null)).use { forwarder ->
+        OkHttpUpstreamForwarder(configProvider(username = "reader1", authKey = null), nonTailnetEnsurer).use { forwarder ->
             val outcome = forwarder.forward(
                 UpstreamRequest(
                     method = "GET",
@@ -140,7 +153,7 @@ class UpstreamKosyncClientTest {
                 booxWhitelistConfirmed = true
             )
         }
-        OkHttpUpstreamForwarder(provider).use { forwarder ->
+        OkHttpUpstreamForwarder(provider, nonTailnetEnsurer).use { forwarder ->
             server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
             forwarder.forward(UpstreamRequest(method = "GET", pathAndQuery = "/syncs/progress/doc1", accept = KosyncProtocol.ACCEPT_V1))
             val req1 = server.takeRequest()
@@ -159,7 +172,7 @@ class UpstreamKosyncClientTest {
 
     @Test
     fun supportsPostPatchAndDeleteWithAndWithoutBody() {
-        OkHttpUpstreamForwarder(configProvider(path = "")).use { forwarder ->
+        OkHttpUpstreamForwarder(configProvider(path = ""), nonTailnetEnsurer).use { forwarder ->
             server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
             forwarder.forward(UpstreamRequest("POST", "/users/create", KosyncProtocol.ACCEPT_V1, body = "{}".toByteArray()))
             assertEquals("POST", server.takeRequest().method)
@@ -189,7 +202,8 @@ class UpstreamKosyncClientTest {
         val result = OkHttpUpstreamForwarder.verifyCredentials(
             baseUrl = server.url("").toString(),
             username = "reader1",
-            authKey = key("5ebe2294ecd0e0f08eab7690d2a6ee69")
+            authKey = key("5ebe2294ecd0e0f08eab7690d2a6ee69"),
+            tailnetEnsurer = nonTailnetEnsurer
         )
 
         assertTrue(result is AuthTestResult.Failure)
@@ -203,59 +217,59 @@ class UpstreamKosyncClientTest {
         val secretKey = key(secretHex)
 
         // Input validation before hitting network
-        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("", "alice", secretKey) is AuthTestResult.Failure)
-        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("ftp://bad.host", "alice", secretKey) is AuthTestResult.Failure)
-        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "  ", secretKey) is AuthTestResult.Failure)
-        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", null) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("", "alice", secretKey, nonTailnetEnsurer) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials("ftp://bad.host", "alice", secretKey, nonTailnetEnsurer) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "  ", secretKey, nonTailnetEnsurer) is AuthTestResult.Failure)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", null, nonTailnetEnsurer) is AuthTestResult.Failure)
         assertEquals(0, server.requestCount)
 
         // 200 reference & username shapes
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"authorized":"OK"}"""))
-        val refResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey)
+        val refResult = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer)
         assertTrue(refResult is AuthTestResult.Success)
         assertNull((refResult as AuthTestResult.Success).normalizedBaseUrl)
         assertEquals(1, server.requestCount)
 
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"username":"alice"}"""))
-        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) is AuthTestResult.Success)
+        assertTrue(OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) is AuthTestResult.Success)
         assertEquals(2, server.requestCount)
 
         // 401 with body & empty body
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"Unauthorized"}"""))
-        val msg401 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg401 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg401.contains("401") && msg401.contains("alice") && msg401.contains("/users/auth") && msg401.contains("Unauthorized"))
         assertFalse("key must never appear in error message", msg401.contains(secretHex))
         assertNoBrandHints(msg401)
 
         server.enqueue(MockResponse().setResponseCode(401).setBody(""))
-        assertTrue((OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message.contains("(empty)"))
+        assertTrue((OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message.contains("(empty)"))
 
         // 403 Forbidden
         server.enqueue(MockResponse().setResponseCode(403).setBody("disabled"))
-        val msg403 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg403 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg403.contains("403") && msg403.contains("disabled"))
         assertNoBrandHints(msg403)
 
         // 404 Not Found
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
-        val msg404 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg404 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg404.contains("404") && msg404.contains("/users/auth") && msg404.contains("Not Found"))
         assertNoBrandHints(msg404)
 
         // 412 Precondition Failed
         server.enqueue(MockResponse().setResponseCode(412).setBody("Bad Accept"))
-        val msg412 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg412 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg412.contains("412") && msg412.contains("Accept"))
         assertNoBrandHints(msg412)
 
         // 500 Internal Server Error
         server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
-        val msg500 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg500 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg500.contains("500") && msg500.contains("boom"))
 
         // Unexpected 200 JSON shape
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"weird"}"""))
-        val msg200 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val msg200 = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(msg200.contains("Unexpected HTTP 200") && msg200.contains("weird"))
 
         // HTML 200
@@ -265,7 +279,7 @@ class UpstreamKosyncClientTest {
                 .setHeader("Content-Type", "text/html")
                 .setBody("<!doctype html><html><head><title>Nginx</title></head></html>")
         )
-        val htmlMsg = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure).message
+        val htmlMsg = (OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure).message
         assertTrue(htmlMsg.contains("HTML instead of KOSync JSON") && htmlMsg.contains("/users/auth"))
         assertNoBrandHints(htmlMsg)
 
@@ -273,7 +287,7 @@ class UpstreamKosyncClientTest {
         val deadServer = MockWebServer().apply { start() }
         val deadUrl = deadServer.url("").toString()
         deadServer.shutdown()
-        val netErr = OkHttpUpstreamForwarder.verifyCredentials(deadUrl, "alice", secretKey) as AuthTestResult.Failure
+        val netErr = OkHttpUpstreamForwarder.verifyCredentials(deadUrl, "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure
         assertTrue(netErr.message.contains("Network error on GET"))
     }
 
@@ -300,24 +314,24 @@ class UpstreamKosyncClientTest {
             }
         }
 
-        val rootRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure
+        val rootRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure
         assertNull(rootRes.normalizedBaseUrl)
         assertEquals(listOf("/users/auth"), recorded.map { it.path })
         assertNoBrandHints(rootRes.message)
 
         recorded.clear()
-        val wrongPathRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/api/kosync").toString(), "alice", secretKey) as AuthTestResult.Failure
+        val wrongPathRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/api/kosync").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure
         assertNull(wrongPathRes.normalizedBaseUrl)
         assertEquals(listOf("/api/kosync/users/auth"), recorded.map { it.path })
         assertNoBrandHints(wrongPathRes.message)
 
         recorded.clear()
-        val okRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync").toString(), "alice", secretKey) as AuthTestResult.Success
+        val okRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Success
         assertNull(okRes.normalizedBaseUrl)
         assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
 
         recorded.clear()
-        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync/users/auth").toString(), "alice", secretKey) as AuthTestResult.Success
+        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials(server.url("/my-sync/users/auth").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Success
         assertEquals(server.url("/my-sync").toString().trimEnd('/'), pastedRes.normalizedBaseUrl!!.value)
         assertEquals(listOf("/my-sync/users/auth"), recorded.map { it.path })
     }
@@ -342,7 +356,7 @@ class UpstreamKosyncClientTest {
             }
         }
 
-        val failure = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey) as AuthTestResult.Failure
+        val failure = OkHttpUpstreamForwarder.verifyCredentials(server.url("").toString(), "alice", secretKey, nonTailnetEnsurer) as AuthTestResult.Failure
         assertNull(failure.normalizedBaseUrl)
         assertEquals(listOf("/users/auth"), recorded.map { it.path })
         assertTrue(failure.message.contains("HTML instead of KOSync JSON"))
@@ -364,6 +378,93 @@ class UpstreamKosyncClientTest {
         assertEquals(resp1, resp2)
         assertEquals(resp1.hashCode(), resp2.hashCode())
         assertNotEquals(resp1, resp3)
+    }
+
+    @Test
+    fun tailnetUpstreamRaisesTunnelBeforeForwardingAndFailsExplicitlyWhenTailscaleMissing() {
+        val secretKey = key("5ebe2294ecd0e0f08eab7690d2a6ee69")
+        val tailnetUrl = "http://books.tail1234.ts.net:${server.port}/sync"
+        val loopbackDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByName("127.0.0.1"))
+        }
+        val testClient = OkHttpUpstreamForwarder.defaultClient().newBuilder().dns(loopbackDns).build()
+
+        try {
+            // 1. Missing Tailscale app -> explicit failure without touching server
+            val missingPolicy = TailnetConnectionPolicy(
+                tunnelRequester = object : TailscaleTunnelRequester {
+                    override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                    override fun requestConnect() = TailscaleConnectRequestResult.AppNotInstalled(
+                        "Tailscale Android app (com.tailscale.ipn) is not installed"
+                    )
+                },
+                reachabilityProbe = object : EndpointReachabilityProbe {
+                    override fun probe(endpoint: ServerEndpoint, timeoutMs: Long) =
+                        ReachabilityProbeResult.Unreachable("unused")
+                },
+                budget = TailnetConnectionBudget.DEFAULT,
+                monotonicTimeMs = { 0L },
+                sleeper = {},
+                jitterSource = { 0.0 },
+                singleFlightLock = ReentrantLock()
+            )
+            val missingAuth = OkHttpUpstreamForwarder.verifyCredentials(
+                baseUrl = tailnetUrl,
+                username = "reader1",
+                authKey = secretKey,
+                tailnetEnsurer = missingPolicy,
+                client = testClient
+            )
+            assertTrue(missingAuth is AuthTestResult.Failure)
+            assertTrue((missingAuth as AuthTestResult.Failure).message.contains("com.tailscale.ipn"))
+            assertEquals(0, server.requestCount)
+
+            // 2. Tailscale connects on 2nd probe -> verifyCredentials succeeds against MockWebServer
+            var now = 0L
+            var intentCalls = 0
+            var probes = 0
+            val raisingPolicy = TailnetConnectionPolicy(
+                tunnelRequester = object : TailscaleTunnelRequester {
+                    override fun currentVpnTransportState() = VpnTransportState.INACTIVE
+                    override fun requestConnect(): TailscaleConnectRequestResult {
+                        intentCalls++
+                        return TailscaleConnectRequestResult.Requested
+                    }
+                },
+                reachabilityProbe = object : EndpointReachabilityProbe {
+                    override fun probe(endpoint: ServerEndpoint, timeoutMs: Long): ReachabilityProbeResult {
+                        assertEquals(ServerEndpoint("books.tail1234.ts.net", server.port), endpoint)
+                        probes++
+                        now += 100L
+                        return if (probes == 1) {
+                            ReachabilityProbeResult.Unreachable("bringing up tunnel")
+                        } else {
+                            ReachabilityProbeResult.Reachable
+                        }
+                    }
+                },
+                budget = TailnetConnectionBudget(2_000L, 500L, 100L, 500L, 0.0),
+                monotonicTimeMs = { now },
+                sleeper = { now += it },
+                jitterSource = { 0.0 },
+                singleFlightLock = ReentrantLock()
+            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"authorized":"OK"}"""))
+            val okAuth = OkHttpUpstreamForwarder.verifyCredentials(
+                baseUrl = tailnetUrl,
+                username = "reader1",
+                authKey = secretKey,
+                tailnetEnsurer = raisingPolicy,
+                client = testClient
+            )
+            assertTrue("expected Success after Tailscale connect, got $okAuth", okAuth is AuthTestResult.Success)
+            assertEquals(1, intentCalls)
+            assertEquals(2, probes)
+            assertEquals(1, server.requestCount)
+        } finally {
+            OkHttpUpstreamForwarder.shutdownClient(testClient)
+        }
     }
 
     private fun assertNoBrandHints(message: String) {

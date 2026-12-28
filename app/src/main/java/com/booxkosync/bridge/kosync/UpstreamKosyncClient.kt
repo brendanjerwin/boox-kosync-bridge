@@ -4,8 +4,10 @@ import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
 import com.booxkosync.bridge.domain.BaseUrlParseResult
+import com.booxkosync.bridge.domain.EnsureTailnetOutcome
 import com.booxkosync.bridge.domain.HttpStatus
 import com.booxkosync.bridge.domain.KosyncAuthKey
+import com.booxkosync.bridge.domain.TailnetConnectionEnsurer
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -148,6 +150,7 @@ private class WireCredentials private constructor(
  */
 class OkHttpUpstreamForwarder(
     private val configProvider: BridgeConfigProvider,
+    private val tailnetEnsurer: TailnetConnectionEnsurer,
     client: OkHttpClient? = null
 ) : UpstreamForwarder, Closeable {
 
@@ -162,7 +165,8 @@ class OkHttpUpstreamForwarder(
             client = client,
             baseUrl = baseUrl,
             request = request,
-            auth = WireCredentials.fromConfig(config)
+            auth = WireCredentials.fromConfig(config),
+            tailnetEnsurer = tailnetEnsurer
         )
     }
 
@@ -199,6 +203,7 @@ class OkHttpUpstreamForwarder(
             baseUrl: String,
             username: String,
             authKey: KosyncAuthKey?,
+            tailnetEnsurer: TailnetConnectionEnsurer,
             client: OkHttpClient? = null
         ): AuthTestResult {
             val parsedUrl = when (val parsed = BaseUrl.parse(baseUrl)) {
@@ -227,7 +232,8 @@ class OkHttpUpstreamForwarder(
                         pathAndQuery = GeneratedKosyncContract.AUTH_PATH,
                         accept = KosyncProtocol.acceptHeader(null)
                     ),
-                    auth = credentials
+                    auth = credentials,
+                    tailnetEnsurer = tailnetEnsurer
                 )
             } finally {
                 if (ownsTransientClient) {
@@ -306,8 +312,32 @@ class OkHttpUpstreamForwarder(
             client: OkHttpClient,
             baseUrl: BaseUrl,
             request: UpstreamRequest,
-            auth: WireCredentials?
+            auth: WireCredentials?,
+            tailnetEnsurer: TailnetConnectionEnsurer
         ): UpstreamOutcome {
+            when (val tailnet = tailnetEnsurer.ensureConnection(baseUrl)) {
+                EnsureTailnetOutcome.NotTailnet,
+                EnsureTailnetOutcome.AlreadyConnected -> Unit
+                is EnsureTailnetOutcome.Connected -> {
+                    // Evict any idle sockets pooled before tunnel bring-up so OkHttp dials fresh.
+                    runCatching { client.connectionPool.evictAll() }
+                }
+                is EnsureTailnetOutcome.TailscaleUnavailable -> {
+                    return UpstreamOutcome.NetworkError(tailnet.reason)
+                }
+                is EnsureTailnetOutcome.TimedOut -> {
+                    return UpstreamOutcome.NetworkError(
+                        "Tailnet server ${tailnet.endpoint} unreachable after " +
+                            "${tailnet.attempts} attempt(s) (${tailnet.elapsedMs}ms): ${tailnet.lastError}"
+                    )
+                }
+                is EnsureTailnetOutcome.Interrupted -> {
+                    return UpstreamOutcome.NetworkError(
+                        "Interrupted while waiting for tailnet server ${tailnet.endpoint}"
+                    )
+                }
+            }
+
             val fullUrl = KosyncProtocol.buildUpstreamUrl(baseUrl, request.pathAndQuery)
 
             val builder = try {

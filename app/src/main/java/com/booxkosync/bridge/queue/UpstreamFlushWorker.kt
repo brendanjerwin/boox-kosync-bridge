@@ -13,6 +13,7 @@ import androidx.work.WorkerParameters
 import com.booxkosync.bridge.data.ConfigStore
 import com.booxkosync.bridge.kosync.OkHttpUpstreamForwarder
 import com.booxkosync.bridge.service.KosyncProxyService
+import com.booxkosync.bridge.tailnet.AndroidTailnetConnector
 import java.util.concurrent.TimeUnit
 
 interface RetryScheduler {
@@ -35,32 +36,34 @@ class UpstreamFlushWorker(
         val configStore = ConfigStore(applicationContext)
         val queueStore = SqlitePendingUpdateStore.getInstance(applicationContext)
 
-        return OkHttpUpstreamForwarder(configStore).use { forwarder ->
-            val flusher = UpstreamQueueFlusher(
-                configProvider = configStore,
-                statusRecorder = configStore,
-                queueStore = queueStore,
-                forwarder = forwarder,
-                baselineStore = queueStore
-            )
-            val outcome = flusher.flushAll(skipIfBusy = false)
-            KosyncProxyService.notifyQueueCountChanged(applicationContext)
-            when (outcome) {
-                is FlushOutcome.AllFlushed -> {
-                    Log.i(TAG, "Flushed ${outcome.flushedCount} queued KOSync update(s)")
-                    Result.success()
-                }
-                is FlushOutcome.AlreadyInProgress -> {
-                    Log.i(TAG, "Queue flush already in progress")
-                    Result.success()
-                }
-                is FlushOutcome.RetryableFailure -> {
-                    Log.w(TAG, "Flush retryable failure (${outcome.remainingCount} remaining): ${outcome.error}")
-                    Result.retry()
-                }
-                is FlushOutcome.NonRetryableFailure -> {
-                    Log.w(TAG, "Flush non-retryable failure (${outcome.remainingCount} remaining): ${outcome.error}")
-                    Result.failure()
+        return AndroidTailnetConnector.createEnsurer(applicationContext).use { tailnetEnsurer ->
+            OkHttpUpstreamForwarder(configStore, tailnetEnsurer).use { forwarder ->
+                val flusher = UpstreamQueueFlusher(
+                    configProvider = configStore,
+                    statusRecorder = configStore,
+                    queueStore = queueStore,
+                    forwarder = forwarder,
+                    baselineStore = queueStore
+                )
+                val outcome = flusher.flushAll(skipIfBusy = false)
+                KosyncProxyService.notifyQueueCountChanged(applicationContext)
+                when (outcome) {
+                    is FlushOutcome.AllFlushed -> {
+                        Log.i(TAG, "Flushed ${outcome.flushedCount} queued KOSync update(s)")
+                        Result.success()
+                    }
+                    is FlushOutcome.AlreadyInProgress -> {
+                        Log.i(TAG, "Queue flush already in progress")
+                        Result.success()
+                    }
+                    is FlushOutcome.RetryableFailure -> {
+                        Log.w(TAG, "Flush retryable failure (${outcome.remainingCount} remaining): ${outcome.error}")
+                        Result.retry()
+                    }
+                    is FlushOutcome.NonRetryableFailure -> {
+                        Log.w(TAG, "Flush non-retryable failure (${outcome.remainingCount} remaining): ${outcome.error}")
+                        Result.failure()
+                    }
                 }
             }
         }

@@ -5,9 +5,12 @@ import com.booxkosync.bridge.contract.KosyncMetadataContract
 import com.booxkosync.bridge.data.BridgeConfig
 import com.booxkosync.bridge.data.BridgeConfigProvider
 import com.booxkosync.bridge.domain.BaseUrl
+import com.booxkosync.bridge.domain.EnsureTailnetOutcome
 import com.booxkosync.bridge.domain.EpochMillis
 import com.booxkosync.bridge.domain.KosyncAuthKey
 import com.booxkosync.bridge.domain.ListenPort
+import com.booxkosync.bridge.domain.TailnetAddress
+import com.booxkosync.bridge.domain.TailnetConnectionEnsurer
 import com.booxkosync.bridge.hash.PartialMd5Hasher
 import com.booxkosync.bridge.kosync.AuthTestResult
 import com.booxkosync.bridge.kosync.GeneratedKosyncContract
@@ -109,12 +112,22 @@ object LiveGrimmoryHarness {
         println("[KOSYNC_CREDS] Loaded KOReader-sync user='$kosyncUser' (key=$kosyncAuthKey)")
         println("[GRIMMORY_ACCOUNT_CREDS] Loaded Grimmory account user='$accountUser'")
 
+        // Desktop JVM harness runs outside Android where the host manages any Tailscale tunnel.
+        val hostTailnetEnsurer = object : TailnetConnectionEnsurer {
+            override fun ensureConnection(baseUrl: BaseUrl): EnsureTailnetOutcome =
+                if (TailnetAddress.isTailnet(baseUrl)) {
+                    EnsureTailnetOutcome.AlreadyConnected
+                } else {
+                    EnsureTailnetOutcome.NotTailnet
+                }
+        }
+
         // 1. [KOSYNC_CREDS] Verify strictly generic verifyCredentials behavior
-        val canonicalRes = OkHttpUpstreamForwarder.verifyCredentials(canonicalKosyncUrl, kosyncUser, kosyncAuthKey)
+        val canonicalRes = OkHttpUpstreamForwarder.verifyCredentials(canonicalKosyncUrl, kosyncUser, kosyncAuthKey, hostTailnetEnsurer)
         println("[KOSYNC_CREDS] verifyCredentials(canonical) => $canonicalRes")
         check(canonicalRes is AuthTestResult.Success && canonicalRes.normalizedBaseUrl == null)
 
-        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials("$canonicalKosyncUrl/users/auth", kosyncUser, kosyncAuthKey)
+        val pastedRes = OkHttpUpstreamForwarder.verifyCredentials("$canonicalKosyncUrl/users/auth", kosyncUser, kosyncAuthKey, hostTailnetEnsurer)
         println("[KOSYNC_CREDS] verifyCredentials(pasted /users/auth) => $pastedRes")
         check(pastedRes is AuthTestResult.Success && pastedRes.normalizedBaseUrl == canonicalBaseUrl)
 
@@ -123,7 +136,7 @@ object LiveGrimmoryHarness {
             Triple("wrong /api/v1", "$grimmoryRoot/api/v1", "401"),
             Triple("bare root HTML", grimmoryRoot, "HTML instead of KOSync JSON")
         )) {
-            val res = OkHttpUpstreamForwarder.verifyCredentials(wrongUrl, kosyncUser, kosyncAuthKey)
+            val res = OkHttpUpstreamForwarder.verifyCredentials(wrongUrl, kosyncUser, kosyncAuthKey, hostTailnetEnsurer)
             println("[KOSYNC_CREDS] verifyCredentials($label) => $res")
             check(res is AuthTestResult.Failure && res.normalizedBaseUrl == null && res.message.contains(expectedToken))
             check(!res.message.contains(kosyncAuthKey.hex))
@@ -237,7 +250,7 @@ object LiveGrimmoryHarness {
         val baselineStore = InMemoryProgressBaselineStore()
         val flushLock = ReentrantLock()
         try {
-            OkHttpUpstreamForwarder(configProvider, client = wireInspectClient).use { forwarder ->
+            OkHttpUpstreamForwarder(configProvider, hostTailnetEnsurer, client = wireInspectClient).use { forwarder ->
                 val engine = KosyncProxyEngine(
                     configProvider = configProvider,
                     statusRecorder = statusRecorder,

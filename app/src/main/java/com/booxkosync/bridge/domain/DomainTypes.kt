@@ -252,6 +252,25 @@ value class ListenPort private constructor(val value: Int) {
     }
 }
 
+/**
+ * Validated `(host, port)` TCP endpoint derived from a [BaseUrl].
+ *
+ * Explicit ports are validated strictly in `1..65535` (no silent fallback to
+ * 80/443 on malformed ports); omitted ports resolve to the RFC 9110 standard
+ * scheme port (`80` for `http`, `443` for `https`).
+ */
+data class ServerEndpoint(
+    val host: String,
+    val port: Int
+) {
+    init {
+        require(host.isNotBlank()) { "Endpoint host must not be blank" }
+        require(port in 1..65535) { "Endpoint port out of range: $port" }
+    }
+
+    override fun toString(): String = if (host.contains(':')) "[$host]:$port" else "$host:$port"
+}
+
 sealed class BaseUrlParseResult {
     data object Empty : BaseUrlParseResult()
     data class Invalid(val reason: String) : BaseUrlParseResult()
@@ -275,6 +294,10 @@ value class BaseUrl private constructor(val value: String) {
     val isCleartextHttp: Boolean
         get() = value.startsWith("http://", ignoreCase = true)
 
+    val endpoint: ServerEndpoint
+        get() = parseEndpoint(value)
+            ?: error("Invariant violated: BaseUrl '$value' has no valid ServerEndpoint")
+
     fun resolve(pathAndQuery: String): String {
         val cleanPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
         return "$value$cleanPath"
@@ -284,6 +307,8 @@ value class BaseUrl private constructor(val value: String) {
 
     companion object {
         private const val BOOK_HASH_PLACEHOLDER = "{bookHash}"
+        private const val DEFAULT_HTTP_PORT = 80
+        private const val DEFAULT_HTTPS_PORT = 443
         private val PROGRESS_GET_PREFIX: String =
             GeneratedKosyncContract.PROGRESS_GET_PATH_TEMPLATE.substringBefore(BOOK_HASH_PLACEHOLDER)
         private val PROGRESS_GET_SUFFIX: String =
@@ -317,8 +342,12 @@ value class BaseUrl private constructor(val value: String) {
             }
             val authorityEnd = stripped.indexOf('/', schemeIdx + 3).let { if (it < 0) stripped.length else it }
             val authority = stripped.substring(schemeIdx + 3, authorityEnd)
-            if (authority.isEmpty() || authority.startsWith(":")) {
-                return BaseUrlParseResult.Invalid("Upstream URL must include a host name")
+            val endpointError = validateAuthority(
+                authority = authority,
+                isHttp = stripped.startsWith("http://", ignoreCase = true)
+            )
+            if (endpointError != null) {
+                return BaseUrlParseResult.Invalid(endpointError)
             }
 
             val normalized = stripPastedKosyncEndpoint(stripped, schemeIdx)
@@ -327,6 +356,67 @@ value class BaseUrl private constructor(val value: String) {
                 url = BaseUrl(normalized),
                 wasNormalized = normalized != rawWithoutTrailingSlash
             )
+        }
+
+        internal fun parseEndpoint(url: String): ServerEndpoint? {
+            val isHttp = url.startsWith("http://", ignoreCase = true)
+            val isHttps = url.startsWith("https://", ignoreCase = true)
+            if (!isHttp && !isHttps) return null
+            val schemeIdx = url.indexOf("://")
+            if (schemeIdx < 0) return null
+            val authorityEnd = url.indexOf('/', schemeIdx + 3).let { if (it < 0) url.length else it }
+            val authority = url.substring(schemeIdx + 3, authorityEnd)
+            return parseAuthority(authority, isHttp)
+        }
+
+        private fun validateAuthority(authority: String, isHttp: Boolean): String? {
+            if (authority.isEmpty() || authority.startsWith(":")) {
+                return "Upstream URL must include a host name"
+            }
+            if (authority.contains('@')) {
+                return "Upstream URL must not embed credentials in authority"
+            }
+            if (parseAuthority(authority, isHttp) == null) {
+                return "Upstream URL has an invalid host or port (port must be 1–65535)"
+            }
+            return null
+        }
+
+        private fun parseAuthority(authority: String, isHttp: Boolean): ServerEndpoint? {
+            if (authority.isEmpty() || authority.contains('@')) return null
+            val defaultPort = if (isHttp) DEFAULT_HTTP_PORT else DEFAULT_HTTPS_PORT
+
+            if (authority.startsWith("[")) {
+                val closeIdx = authority.indexOf(']')
+                if (closeIdx <= 1) return null
+                val host = authority.substring(1, closeIdx)
+                if (host.isBlank()) return null
+                val rest = authority.substring(closeIdx + 1)
+                val port = when {
+                    rest.isEmpty() -> defaultPort
+                    rest.startsWith(":") -> parseExplicitPort(rest.substring(1)) ?: return null
+                    else -> return null
+                }
+                return ServerEndpoint(host, port)
+            }
+
+            val colonIdx = authority.indexOf(':')
+            if (colonIdx < 0) {
+                return ServerEndpoint(authority, defaultPort)
+            }
+            // Reject multiple colons outside brackets (unbracketed IPv6 or malformed authority).
+            if (authority.indexOf(':', colonIdx + 1) >= 0) return null
+            val host = authority.substring(0, colonIdx)
+            if (host.isBlank()) return null
+            val port = parseExplicitPort(authority.substring(colonIdx + 1)) ?: return null
+            return ServerEndpoint(host, port)
+        }
+
+        private fun parseExplicitPort(raw: String): Int? {
+            if (raw.isEmpty() || raw.length > 5 || !raw.all { it in '0'..'9' }) return null
+            if (raw.length > 1 && raw[0] == '0') return null
+            val parsed = raw.toIntOrNull() ?: return null
+            return if (parsed in 1..65535) parsed else null
         }
 
         fun parseOrNull(raw: String?): BaseUrl? {

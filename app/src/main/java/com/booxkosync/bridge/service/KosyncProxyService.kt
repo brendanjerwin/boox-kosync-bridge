@@ -24,6 +24,8 @@ import com.booxkosync.bridge.proxy.KosyncProxyEngine
 import com.booxkosync.bridge.proxy.LoopbackProxyServer
 import com.booxkosync.bridge.queue.SqlitePendingUpdateStore
 import com.booxkosync.bridge.queue.UpstreamFlushWorker
+import com.booxkosync.bridge.tailnet.AndroidTailnetConnector
+import com.booxkosync.bridge.tailnet.ManagedTailnetEnsurer
 import com.booxkosync.bridge.ui.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -40,6 +42,7 @@ class KosyncProxyService : Service() {
     private lateinit var configStore: ConfigStore
     private lateinit var queueStore: SqlitePendingUpdateStore
     private lateinit var hashCacheDb: BookHashCacheDb
+    private lateinit var tailnetEnsurer: ManagedTailnetEnsurer
     private lateinit var forwarder: OkHttpUpstreamForwarder
     private lateinit var proxyEngine: KosyncProxyEngine
 
@@ -58,7 +61,8 @@ class KosyncProxyService : Service() {
 
         val metadataStore = OnyxMetadataStore(this)
         val onyxWriter = OnyxBookSyncWriter(this, metadataStore, hashCacheDb)
-        forwarder = OkHttpUpstreamForwarder(configStore)
+        tailnetEnsurer = AndroidTailnetConnector.createEnsurer(this)
+        forwarder = OkHttpUpstreamForwarder(configStore, tailnetEnsurer)
         val retryScheduler = UpstreamFlushWorker.createScheduler(this)
 
         proxyEngine = KosyncProxyEngine(
@@ -120,6 +124,7 @@ class KosyncProxyService : Service() {
         }
         stopServer()
         runCatching { forwarder.close() }
+        runCatching { tailnetEnsurer.close() }
         super.onDestroy()
     }
 
